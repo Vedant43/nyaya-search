@@ -18,9 +18,7 @@ dependencies = [
     "pydantic-settings>=2.6",
     "sentence-transformers>=3.3",
     "transformers>=4.51",
-    # PyTorch has no 2.15.0 wheel on any cu12x index (checked 2026-11-12:
-    # cu128 stops at 2.11.0, cu126 at 2.14.1). 2.14.1 from cu126 is the newest
-    # CUDA 12.x build for cp312 / win_amd64.
+    # CPU build, from the PyTorch CPU index on Windows and Linux (see [tool.uv.sources]).
     "torch==2.14.1",
     "openai>=1.50",
     "httpx>=0.27",
@@ -52,18 +50,8 @@ nyaya-eval = "nyaya.eval.cli:main"
 requires = ["uv_build>=0.11,<0.12"]
 build-backend = "uv_build"
 
-# PyTorch from PyPI on Windows is CPU-only, so torch comes from the PyTorch
-# CUDA index. The design names pytorch-cu128, but that index has no wheel for
-# a torch release newer than 2.11.0; cu126 is the newest cu12x index with a
-# current wheel (torch 2.14.1).
-[[tool.uv.index]]
-name = "pytorch-cu126"
-url = "https://download.pytorch.org/whl/cu126"
-explicit = true
-
-# Linux (CI on GitHub-hosted runners, which have no GPU) takes the CPU build
-# from the PyTorch CPU index instead: the same torch version, without the
-# multi-gigabyte CUDA wheels. Windows (the author's RTX 2060) is unchanged.
+# torch comes from the PyTorch CPU index on Windows and Linux: the same torch
+# version on both, without the multi-gigabyte GPU wheels.
 [[tool.uv.index]]
 name = "pytorch-cpu"
 url = "https://download.pytorch.org/whl/cpu"
@@ -79,8 +67,7 @@ override-dependencies = ["jiter>=0.6.1", "rich>=13.7.0"]
 
 [tool.uv.sources]
 torch = [
-    { index = "pytorch-cu126", marker = "sys_platform == 'win32'" },
-    { index = "pytorch-cpu", marker = "sys_platform == 'linux'" },
+    { index = "pytorch-cpu", marker = "sys_platform == 'win32' or sys_platform == 'linux'" },
 ]
 
 [tool.pytest.ini_options]

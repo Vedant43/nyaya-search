@@ -31,7 +31,7 @@ jobs:
         run: uv python install 3.12
 
       # On Linux, pyproject.toml takes torch from the PyTorch CPU index, so
-      # this installs the CPU build (no CUDA wheels). --locked fails if
+      # this installs the CPU build. --locked fails if
       # uv.lock is out of date with pyproject.toml.
       - name: Install dependencies
         run: uv sync --locked --extra dev --extra eval

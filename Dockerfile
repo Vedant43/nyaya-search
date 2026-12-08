@@ -5,11 +5,9 @@
 # * No model weights are baked in. The embedder and reranker download from
 #   Hugging Face into /hf-cache on first start; mount a volume there (the
 #   compose "api" profile does) so they download once.
-# * NYAYA_DEVICE=cpu runs both models in float32 on the CPU. It works without
-#   a GPU but is several times slower than the RTX 2060 the latency target
-#   (G7) is measured on.
-# * The index is built outside this image (nyaya-build, on a GPU machine) and
-#   read from Postgres through DATABASE_URL.
+# * Both models run in float32 on the CPU.
+# * The index is built outside this image (nyaya-build, with embeddings from a
+#   Kaggle notebook) and read from Postgres through DATABASE_URL.
 #
 # Build and run with docker compose (see README):
 #   docker compose --profile api up -d --build
@@ -26,7 +24,7 @@ ENV UV_COMPILE_BYTECODE=1 \
 WORKDIR /app
 
 # Dependencies first, so code changes reuse this layer. On Linux, pyproject.toml
-# takes torch from the PyTorch CPU index: no CUDA wheels in the image.
+# takes torch from the PyTorch CPU index.
 COPY pyproject.toml uv.lock README.md ./
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-install-project --no-dev
@@ -45,7 +43,6 @@ RUN useradd --create-home --uid 10001 nyaya \
     && chown nyaya:nyaya /hf-cache
 
 ENV PATH="/app/.venv/bin:$PATH" \
-    NYAYA_DEVICE=cpu \
     HF_HOME=/hf-cache
 
 USER nyaya
