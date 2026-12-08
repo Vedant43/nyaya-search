@@ -38,7 +38,7 @@ after this version works end to end.
 with one exception:
 
 *   **Live system:** search, embedding, reranking, the API and the web page
-    run on one Windows PC with a 6 GB RTX 2060 and 16 GB of RAM.
+    run on one Windows PC with 16 GB of RAM, on the CPU.
 *   **Answers:** written by a language model called through a free hosted
     API.
 *   **Batch embedding of larger runs:** can use free Kaggle GPU notebooks.
@@ -361,7 +361,7 @@ BUILD PIPELINE (2010–2026 slice)
   [4 Zone]        header | issue | editorial (Held points) | references | judgment (opinions)
   [5 Chunk]       opinion -> numbered paragraph -> size pass (split long, merge short); metadata header
   [6 Link]        Held point "[Para N]" -> judgment chunks; citation aliases
-  [7 Embed]       local GPU: Qwen3-Embedding-0.6B, 1024 dimensions (Kaggle for large runs)
+  [7 Embed]       Kaggle GPU: Qwen3-Embedding-0.6B, 1024 dimensions
   [8 Load]        Postgres: judgments, chunks, vectors, aliases, links, refs -> HNSW + full-text indexes
         v
   +---------------------------- PostgreSQL 17 + pgvector >= 0.8 (Docker, on the PC) ----------------------------+
@@ -687,8 +687,8 @@ zone then falls back to the whole clean text, and the document is flagged
 
 **7. Embed.**
 
-*   **Model:** Qwen3-Embedding-0.6B at fp16, run on the local RTX 2060,
-    producing 1024 dimensions.
+*   **Model:** Qwen3-Embedding-0.6B, run in fp16 on a Kaggle GPU for the
+    corpus (float32 on the CPU for queries), producing 1024 dimensions.
 *   **Text embedded:** header, a blank line, then the chunk text. Documents
     get no prefix.
 *   **Queries** get this prefix: `Instruct: Given a legal research question,
@@ -978,7 +978,7 @@ with the citation text as the question.
         | Postgres `ts_rank`, normalisation 1 | 3.3 | 0.61 / 0.80 / 0.52 | 0.70 / 0.80 / 0.55 |
         | BM25 (`bm25s`) | 0.04 | 0.64 / 0.84 / 0.57 | 0.73 / 0.84 / 0.56 |
 
-        The keyword times are single-threaded, warm, on the RTX 2060
+        The keyword times are single-threaded, warm, on the development
         machine; the Postgres query ranks every chunk that contains any
         question word.
 *   **Exact search for G4:** the same vector query run with index scans
@@ -994,8 +994,8 @@ to.
 
 **Reranking.**
 
-*   **Primary:** Qwen3-Reranker-0.6B on the local GPU, through
-    `transformers` (`AutoModelForCausalLM`, fp16), following its model card.
+*   **Primary:** Qwen3-Reranker-0.6B on the CPU, through
+    `transformers` (`AutoModelForCausalLM`, float32), following its model card.
     *   **Input:** each candidate is formatted with the model's template: a
         system message telling it to judge whether the Document meets the
         Query, answering only "yes" or "no"; then `<Instruct>:
@@ -1042,7 +1042,7 @@ to.
     yes-minus-no logit margin `m` instead was considered and not done: P =
     1 / (1 + e^−m) is strictly increasing in `m`, so a threshold on either
     refuses exactly the same questions (0.99691 is `m` = 5.78). Precision
-    is not the problem either: the logits are fp16, whose step near 5.8 is
+    is not the problem either: the logits are low-precision, whose step near 5.8 is
     about 0.004, which moves P by about 1e-5. Changing the score would
     change `rerank_score` in the API, the trace and the page, for no change
     in any decision. The real fragility is the sample size (84 questions):
@@ -1174,19 +1174,18 @@ to.
 | Part | Where | Why |
 | --- | --- | --- |
 | Manifest, calibrate, parse, zone, chunk, link | PC (CPU) | PyMuPDF is fast; no GPU needed |
-| Embedding the 2010–2026 slice | PC GPU (Qwen3-Embedding-0.6B, fp16, about 1.2 GB) | removes a Kaggle round trip from the development loop |
-| Large embedding runs (full corpus, High Court) | Kaggle GPU | runs too large for the PC |
+| Embedding the corpus (2010–2026 slice, full corpus, High Court) | Kaggle GPU (Qwen3-Embedding-0.6B, fp16) | runs too large for the PC |
 | PostgreSQL + pgvector | PC, Docker, 4 GB memory limit | about 1 GB of raw vectors at 250k × 1024 float32, plus HNSW |
-| Query embedding + reranker | PC GPU | about 1.2 GB each, kept loaded |
+| Query embedding + reranker | PC (CPU) | about 1.2 GB each, kept loaded |
 | Fallback reranker | Cohere via OpenRouter (paid, fallback only) | used only if the local reranker fails |
-| Answer LLM, judge LLM | free hosted APIs | no GPU memory left for an LLM |
+| Answer LLM, judge LLM | free hosted APIs | too little memory left for an LLM |
 
 ### Models and tools
 
 | Item | Choice | Status | How it is confirmed or replaced |
 | --- | --- | --- | --- |
 | Embedding model | Qwen3-Embedding-0.6B, 1024 dimensions | provisional | `scripts/select_models.py` compares it with BAAI/bge-m3 (also 1024 dimensions) on the development set |
-| Reranker | Qwen3-Reranker-0.6B, local | provisional | the same comparison; must fit in 6 GB together with the embedder |
+| Reranker | Qwen3-Reranker-0.6B, local | provisional | the same comparison; must fit in memory together with the embedder |
 | Fallback reranker | Cohere Rerank 5 Fast via OpenRouter | decided | used only on local failure; every use logged |
 | Refusal thresholds | 0.99691 (Qwen3, tuned 2026-11-17 on `dev_draft_v0` + `unanswerable_v1`), 0.20 (Cohere, seed) | Qwen tuned; Cohere provisional | `nyaya-eval tune-threshold` |
 | Answer LLM | a free hosted model behind an OpenAI-compatible client | open | chosen before the first answer run; its free tier must cover a run, or split it across days |
@@ -1237,11 +1236,11 @@ to.
     Labelling individual sentences and letting code copy the quote (from the
     external review) is deferred, to be tested as one evaluation variant.
 
-### Alternative E: A small LLM on the local GPU
+### Alternative E: A small LLM on the local machine
 
 *   **Pros**: fully local, with no rate limits and no model drift.
-*   **Cons**: only a model of about 3–4 billion parameters fits in 6 GB next
-    to the embedder and reranker, and such models write weaker answers.
+*   **Cons**: only a model of about 3–4 billion parameters fits in memory
+    next to the embedder and reranker, and such models write weaker answers.
 *   **Decision**: Rejected. A free hosted API is used through one client.
 
 ### Alternative F: Docling for every era
@@ -1566,7 +1565,7 @@ to.
         answer model). Gemini Flash returns once a free-tier key is
         available; only `.env` changes.
 *   **Rerank latency (decided 2026-11-13, Phase 1 integration):** reranking
-    100 candidates took about 7.4 s on the RTX 2060 (6 GB) in the
+    100 candidates took about 7.4 s in the
     store-search work, against a 15 s answer target. Decision:
     `retrieval.rerank_candidates` 100 → 50; `encoders.rerank_batch_size` = 4
     (a setting now); the reranker loads with `attn_implementation="sdpa"`.
@@ -1575,8 +1574,7 @@ to.
         attention 10.3 s and 15.9 s. In the pipeline, with the embedder
         also loaded, 50 candidates took 15–34 s: the reranker computed
         logits for every position over the 151k-word vocabulary (about 1 GB
-        per batch), which pushed VRAM past 6 GB into Windows' shared-memory
-        fallback.
+        per batch), which pushed memory use past what the machine could hold.
     *   **Fix (same day):** the forward pass now asks for the last position
         only (`logits_to_keep=1`). Re-measured: sdpa 4.3 s for 50 and 8.4 s
         for 100 (peak 1.6–1.7 GB); eager 6.5 s and 12.6 s. Sdpa is kept. In
@@ -1662,18 +1660,10 @@ to.
         *   `sentence-transformers`, `transformers`, `torch`;
         *   `openai` (answer and judge LLMs), `httpx` (the OpenRouter rerank
             call), `regex`.
-    *   **PyTorch on Windows:** declare a `[[tool.uv.index]]` named
-        `pytorch-cu128` with URL `https://download.pytorch.org/whl/cu128`
-        (`explicit = true`), and point `torch` at it through
-        `[tool.uv.sources]`. PyTorch from PyPI on Windows is CPU-only: the
-        current `.venv` has `torch 2.15.0+cpu`. If the index has no wheel for
-        the pinned torch version, use the newest `cu12x` index that does,
-        and record it here.
-        *   **Recorded 2026-11-12 (Phase 0):** no `cu12x` index has a
-            torch 2.15.0 wheel for cp312 / win_amd64 (`cu128` stops at
-            2.11.0; `cu126` at 2.14.1; 2.15.0 exists only for `cu132` and
-            CPU). `pyproject.toml` pins `torch==2.14.1` from an index named
-            `pytorch-cu126` (`https://download.pytorch.org/whl/cu126`).
+    *   **PyTorch:** the CPU build. `pyproject.toml` pins `torch==2.14.1`
+        from a `[[tool.uv.index]]` named `pytorch-cpu`
+        (`https://download.pytorch.org/whl/cpu`, `explicit = true`) on
+        Windows and Linux, through `[tool.uv.sources]`.
     *   **Extras:**
         *   `eval`: `bm25s`, `scipy`;
         *   `dev`: `pytest`, `pytest-cov`, `ruff`.
@@ -1739,7 +1729,7 @@ to.
 | `embed.model`, `embed.revision`, `embed.dim`, `embed.query_prefix` | str/int | `Qwen/Qwen3-Embedding-0.6B`; commit `97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3` (pinned 2026-11-13); 1024; prefix in Technical Plan step 7 |
 | `rerank.model`, `rerank.revision`, `rerank.instruction`, `rerank.fallback_model` | str | `Qwen/Qwen3-Reranker-0.6B`; commit `e61197ed45024b0ed8a2d74b80b4d909f1255473` (pinned 2026-11-13); instruction in Query pipeline "Reranking"; `cohere/rerank-5-fast` |
 | `retrieval.keyword_k`, `retrieval.vector_k`, `retrieval.rrf_k`, `retrieval.rerank_candidates`, `retrieval.final_k`, `retrieval.ef_search` | int | 50, 50, 60, 50 (was 100; changed 2026-11-13, see Open Questions), 8, 100 |
-| `encoders.rerank_batch_size`, `encoders.embed_batch_size`, `encoders.max_tokens` | int | 4 (pairs per reranker pass, inside 6 GB VRAM), 16 (chunks per embedder pass; the build also caps a pass at 16 × 1,024 tokens), 8000 (the G6 `over_model_limit` token limit); added 2026-11-13 |
+| `encoders.rerank_batch_size`, `encoders.embed_batch_size`, `encoders.max_tokens` | int | 4 (pairs per reranker pass), 16 (chunks per embedder pass; the build also caps a pass at 16 × 1,024 tokens), 8000 (the G6 `over_model_limit` token limit); added 2026-11-13 |
 | `retrieval.expand_rank_offset`, `retrieval.lookup_max_editorial` | float, int | 0.5, 3 |
 | `refusal.threshold_qwen`, `refusal.threshold_cohere` | float | 0.35, 0.20 (seed values only; the gate reads `index_versions`) |
 | `refusal.max_wrong_refusal_share` | float | 0.10 |
@@ -2148,19 +2138,19 @@ to.
             stays 1.
         *   **`embed`** sorts chunks by token length and batches them so that
             batch size × longest length stays within
-            `encoders.embed_batch_size` × 1,024 tokens, which keeps peak VRAM
-            flat. It logs progress and peak VRAM.
+            `encoders.embed_batch_size` × 1,024 tokens, which keeps peak memory
+            flat. It logs progress and peak memory.
         *   The G6 gate also fails when tokens were not counted.
 
 #### 27. `src/nyaya/models/encoders.py` (Create, Phase 1)
 
 *   **Type / Scope**: Python module
 *   **Proposed Changes**:
-    *   **`Embedder`:** Qwen3-Embedding-0.6B at fp16 on CUDA, with
+    *   **`Embedder`:** Qwen3-Embedding-0.6B in float32 on the CPU, with
         normalised output. It adds the query prefix to queries only.
     *   **`Reranker`:**
         *   **Primary:** Qwen3-Reranker-0.6B through `transformers`
-            (`AutoModelForCausalLM`, fp16, CUDA), at `rerank.revision`. It
+            (`AutoModelForCausalLM`, float32, CPU), at `rerank.revision`. It
             formats each (question, header + text) pair with the model-card
             template and `rerank.instruction`, and returns the softmax
             probability of the "yes" token against "no" (see Query pipeline,
@@ -2170,7 +2160,6 @@ to.
             documents, top_n}`. It is used only if the primary raises an
             error.
     *   **Startup checks:**
-        *   assert `torch.cuda.is_available()`;
         *   if the index was embedded on Kaggle, compare the 5 reference
             passages in `build/vectors/reference/passages.json` with
             `build/vectors/reference/vectors.npy`. They must reach a cosine of
@@ -2192,7 +2181,7 @@ to.
         (`<year>.npy`, `.ids.txt`, `.sha1.txt`, `reference/`),
         `state/embed_<year>.json` (the same stamp as `nyaya-build embed`, so a
         copied year counts as done) and `embed_report.json` (GPU, versions,
-        time, chunks/s, peak VRAM). Its copies of `document_text`,
+        time, chunks/s, peak GPU memory). Its copies of `document_text`,
         `text_hash`, `token_batches`, the stamp and the padding table are
         checked against the originals by `tests/test_kaggle.py`.
     *   **`kaggle/push.py`** (official `kaggle` package, extra `kaggle`):
@@ -2211,7 +2200,7 @@ to.
         About 32 minutes of GPU quota in all, including package installs and
         model downloads (the API reported 6 hours allowed). Kaggle gave the
         session two T4s; the script uses one. On the 18,417 chunks whose text was unchanged since
-        the local RTX 2060 embed, the Kaggle Qwen vectors reach a cosine of
+        the earlier local embed, the Kaggle Qwen vectors reach a cosine of
         0.9995 or more with the local ones (`encoder_check.min_cosine` is
         0.999).
 
@@ -2350,7 +2339,7 @@ to.
         *   **Concurrency:** the API answers in a thread pool, so the engine
             gives each worker thread its own Postgres connection, opened on
             first use (no pool library). GPU calls (query embedding,
-            reranking) are serialised by one lock to stay inside 6 GB.
+            reranking) are serialised by one lock.
         *   **Act filter:** the engine maps the filter value with the
             zoner's normaliser (`normalize_text`, then
             `config/act_aliases.toml`).
@@ -2398,11 +2387,9 @@ to.
     *   **As built (2026-11-13, branch `p4-demo`): CPU container.**
         `nyaya-api --host` (default 127.0.0.1) lets the `Dockerfile` bind
         0.0.0.0 inside its container; the compose `api` profile publishes
-        it on the host's 127.0.0.1:8000 next to `db`. `NYAYA_DEVICE=cpu`
-        (environment, default `cuda`) loads the embedder and reranker in
-        float32 on the CPU and lets `startup_check` pass without CUDA. No
-        model weights are in the image; they download into the `hf_cache`
-        volume. The GPU path and its float16 models are unchanged.
+        it on the host's 127.0.0.1:8000 next to `db`. The embedder and reranker
+        load in float32 on the CPU. No model weights are in the image; they
+        download into the `hf_cache` volume.
 
 #### 38. `web/index.html`, `web/app.js`, `web/style.css` (Create, Phase 1)
 
@@ -2549,8 +2536,8 @@ to.
 *   **Proposed Changes**:
     *   **Comparison:** Qwen3-Embedding-0.6B against BAAI/bge-m3, each with
         Qwen3-Reranker-0.6B, on `dev_v1` over 2025.
-    *   **Measures:** recall@50 and recall@5, encode throughput on the RTX
-        2060, and peak GPU memory together.
+    *   **Measures:** recall@50 and recall@5, encode throughput on the Kaggle
+        GPU, and peak GPU memory together.
     *   **Output:** the results go to `docs/model_selection.md`. The author
         chooses, and the choice is written to config.
 *   **As built (2026-11-13, branch `p4-kaggle`):** `--vectors MODEL=DIR`

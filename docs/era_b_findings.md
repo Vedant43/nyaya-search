@@ -290,7 +290,7 @@ the OCR itself (below).
 * **Time:** parse-chunk about 0.16 s per judgment in one process on this
   machine (measured while the GPU build ran): about 1 hour, or 15–20
   minutes with 4 workers. Embedding at the 17 chunks per second measured
-  for 2025 on the RTX 2060: about **5 hours**. Load and the HNSW rebuild
+  for 2025: about **5 hours**. Load and the HNSW rebuild
   come on top (not measured for this size).
 * **Disk:** vectors 305,000 × 4 KB = **1.25 GB** (`build/vectors`, float32);
   chunk records about 2.4 KB each, **0.75 GB**; judgments with clean text

@@ -157,8 +157,7 @@
 
 *   **Where:** L1091–1096.
 *   **Fix:**
-    *   Pin PyTorch to a CUDA wheel index through `[tool.uv.sources]`.
-    *   Check `torch.cuda.is_available()` at startup.
+    *   Pin PyTorch to one version through `[tool.uv.sources]`.
 
 ### Major 5: gaps in the chunker
 

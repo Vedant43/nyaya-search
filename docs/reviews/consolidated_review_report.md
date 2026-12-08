@@ -118,7 +118,7 @@ These have more than one defensible answer, and other fixes wait on them.
 | M16 | Join tar offsets on `<path>_EN.pdf` and store `offset_data`. Port the code from `scripts/data_check.py` lines 65–100. | ZO-N7, S9-CD-M3 |
 | M17 | Move era classification into `parse-chunk`, starting from `MARKERS` in `layout_study.py`. | S9-CD-M5 |
 | M18 | Search details: an OR query ranked with `ts_rank_cd`; `hnsw.iterative_scan` and `ef_search` if HNSW is used; added chunks ranked at their parent's rank + 0.5 with the cap applied after expansion; rerank on header + text; JSON output `{"sentences": [...]}`. | S9-M2, S9-M9 |
-| M19 | Embedding: fix the header + text format and the query/passage prefixes; the Kaggle job writes reference vectors for the startup check; PyTorch pinned to a CUDA wheel index. | S9-M3, S9-M4 |
+| M19 | Embedding: fix the header + text format and the query/passage prefixes; the Kaggle job writes reference vectors for the startup check; PyTorch pinned to one version. | S9-M3, S9-M4 |
 | M20 | Chunker and zoner: zone start and end patterns per era; the Era D author marker "*"; phrase rules limited to the start of each opinion; a named sentence splitter with abbreviations; `majority` never inferred from position. | S9-M5, S9-M6, ZO-N3 |
 | M21 | Build failures go to `build/skipped.csv` and `build/errors.jsonl`, with a count threshold that fails the build. Wrap each API request in a 30-second timeout. | S9-M10, S9-CD-M11 |
 | M22 | Evaluation definitions: an `exclude` field; `scored_zones`; the G4 pass rule (a confidence-interval bound); "wrong answer"; how `partial` counts; the hand-label format and agreement measure; `tune-threshold`; `latency`. | S9-M11, Comp #13 |

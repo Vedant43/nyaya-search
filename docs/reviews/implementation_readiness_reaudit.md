@@ -63,7 +63,7 @@
 | N10 | Supplement citations could collide; aliases pointed at paths not loaded | `scr:YYYY:sN:P` form; aliases only for loaded paths, keyed by version |
 | N11 | The retry deadline was unnamed | `timeouts.answer_deadline_s` = 15 |
 | N12 | CUJ 3 lacked a check on a 2010–2023 judgment | Checklist uses `2018_10_937_952` through its catchword Act |
-| Nits | listed in the re-audit | All applied: CNR regex, `?highlight=` meaning, CUDA index URL, `pydantic-settings`, enum casing, full Zone enum, one reference-vector path, the reranker cap, chunk keys, `skipped.csv` columns, version-keyed indexes, rows without a PDF, a `g6-holdout` command, safety-critical labels |
+| Nits | listed in the re-audit | All applied: CNR regex, `?highlight=` meaning, torch index URL, `pydantic-settings`, enum casing, full Zone enum, one reference-vector path, the reranker cap, chunk keys, `skipped.csv` columns, version-keyed indexes, rows without a PDF, a `g6-holdout` command, safety-critical labels |
 
 ## Accepted trade-offs
 

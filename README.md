@@ -113,7 +113,19 @@ The `api` compose profile builds a CPU image (no model weights baked in; they do
 docker compose --profile api up -d --build      # http://127.0.0.1:8000
 ```
 
-On the CPU, answers are several times slower than on a GPU; the latency target (G7) is measured on the GPU.
+The CPU API uses the `[cpu_api]` settings for live requests. It reranks up to
+eight passages and allows 90 seconds by default. The smaller shortlist can
+affect recall. Build checks and evaluation use the regular retrieval settings.
+
+**Faster reranking: hosted first.** Reranking is the slow step on a CPU. Setting
+`primary = "cohere"` under `[rerank]` in `config/settings.toml` makes the hosted
+Cohere reranker (through OpenRouter, `OPENROUTER_API_KEY`, paid per call) score
+first. The local Qwen reranker is then not loaded at startup, only if a hosted
+call fails, and the API uses the regular retrieval settings (50 candidates, 30 s)
+instead of the `[cpu_api]` limits. The refusal threshold follows the reranker
+that scored, so tune the hosted one before relying on it:
+`uv run nyaya-eval tune-threshold --rerankers cohere`. `nyaya-eval retrieval`
+and `nyaya-eval probe` also follow `rerank.primary`.
 
 ### API
 

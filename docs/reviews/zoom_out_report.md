@@ -425,7 +425,7 @@ reviewer's fix.
 
 *   **Problem:** every parser fix forces a manual Kaggle round trip to
     re-embed. The 2025 slice, about 1,000 judgments times about 19 chunks,
-    could plausibly be embedded on the local RTX 2060 in minutes to an
+    could plausibly be embedded locally in minutes to an
     hour.
 *   **Fix:**
     *   Key each vector by a hash of (embedding model, revision, header +

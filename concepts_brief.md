@@ -211,10 +211,10 @@ half-built layers. Two rules guard against it:
   - Detect the statute notice with fixed rules on the cited passages. If it
     fires on more than about half of answers, make it standing text too.
 - **The 15-second target has no budget behind it.** The LLM, embedder and
-  reranker share one GPU: an NVIDIA RTX 2060 with 6 GB of memory. A 7 to 8
-  billion parameter LLM compressed to 4 bits alone takes about 5 GB, which
-  leaves almost nothing for the reranker and embedder. Docling's layout
-  models also use the GPU during parsing. Ollama may
+  reranker would share one machine. A 7 to 8 billion parameter LLM compressed
+  to 4 bits alone takes about 5 GB of memory, which leaves little for the
+  reranker and embedder. Docling's layout models also compete for the same
+  resources during parsing. Ollama may
   unload models between requests. Five to ten passages of 400 words is about
   4,000 to 8,000 prompt tokens. Before the target is frozen:
   - write a time budget per stage;
@@ -429,15 +429,15 @@ half-built layers. Two rules guard against it:
     * the LLM producing no valid citation.
 
   Undecided.
-* **GPU placement:**
+* **Model placement:**
   * keep all models loaded and use a smaller LLM;
   * swap models in and out per question;
-  * run the embedder and reranker on the CPU and keep the GPU for the LLM.
+  * run the embedder and reranker on the CPU and call the LLM as a hosted API.
 
   Resolved by author:
   * the answer LLM moves to a free hosted API;
   * heavy batch jobs move to free cloud notebooks;
-  * the local 6 GB GPU runs only the embedder and reranker for live queries.
+  * the local machine runs only the embedder and reranker for live queries, on the CPU.
 
   Rejected: a small local LLM, because its answers are weaker.
 * **Judge for supported claims:** a local LLM from a different family, a
@@ -556,7 +556,7 @@ half-built layers. Two rules guard against it:
     * It saves cleaned text and vectors, which are then brought back to the
       local machine.
   * **The live assistant** (search, reranking, API, web page) runs on the
-    local machine: a 6 GB RTX 2060.
+    local machine, on the CPU.
 * **Answer LLM:** called through a free hosted LLM API. The provider is
   undecided, and every call goes through one swappable interface.
 * **Build sequence:** a thin version that runs end to end comes first, then
@@ -625,8 +625,8 @@ half-built layers. Two rules guard against it:
 * **Cost:** zero. A free tier is acceptable.
 * **Free-tier limits:** must cover an evaluation run, or the run can be split
   across days.
-* **Platform:** works on Windows with CUDA and fits in GPU memory alongside
-  the other models.
+* **Platform:** works on Windows and fits in memory alongside the other
+  models.
 * **Search:** exact and approximate search over the same vectors, filtering
   by metadata, and a keyword or combined keyword-plus-vector option.
 * **Index:** adds partitions without a full rebuild, and keeps vectors on disk

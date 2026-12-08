@@ -39,7 +39,7 @@ At query time, a rule-based router picks one of three routes:
 *   hybrid search: keyword and vector search, merged by reciprocal rank
     fusion.
 
-Results are reranked on the local GPU, then pass a refusal gate based on the
+Results are reranked locally, then pass a refusal gate based on the
 reranker score. A free hosted LLM writes the answer as JSON sentences, each
 carrying passage labels and quotes. Sentences that fail the check go into a
 hidden `unverified` list.
