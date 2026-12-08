@@ -183,13 +183,13 @@ def test_output_is_what_the_loader_and_startup_check_read(tmp_path, settings):
     passages = json.loads((out / "vectors" / "reference" / "passages.json").read_text("utf-8"))
     assert len(passages) == 5 and {"chunk_id", "header", "text"} <= set(passages[0])
     embedder = enc.Embedder(settings, model=FakeST())
-    check = enc.startup_check(settings, embedder, out, cuda_available=lambda: True)
+    check = enc.startup_check(settings, embedder, out)
     assert check["reference_checked"] and check["min_cosine"] > 0.9999
 
     # a different model's vectors fail it
     other = enc.Embedder(settings, model=_ShiftedST())
     with pytest.raises(enc.EncoderCheckError, match="disagrees"):
-        enc.startup_check(settings, other, out, cuda_available=lambda: True)
+        enc.startup_check(settings, other, out)
 
     # report
     assert rep["chunks"] == len(CHUNKS) and rep["dim"] == DIM

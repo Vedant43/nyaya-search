@@ -550,6 +550,47 @@ def test_main_binds_localhost(monkeypatch: pytest.MonkeyPatch, backend: FakeBack
     assert seen["host"] == "0.0.0.0"
 
 
+def test_main_applies_the_cpu_limits(monkeypatch: pytest.MonkeyPatch, backend: FakeBackend) -> None:
+    import nyaya.api.app as app_module
+
+    base = load_settings(env_file=None)
+    seen = []
+
+    def record_backend(settings):
+        seen.append(settings)
+        return backend
+
+    monkeypatch.setattr(app_module, "load_settings", lambda: base)
+    monkeypatch.setattr(app_module, "build_backend", record_backend)
+    monkeypatch.setattr(app_module.uvicorn, "run", lambda *_args, **_kwargs: None)
+    app_module.main([])
+    (settings,) = seen
+    assert base.retrieval.rerank_candidates == 50 and base.timeouts.request_s == 30
+    assert settings.retrieval.rerank_candidates == 8
+    assert settings.timeouts.request_s == settings.timeouts.answer_deadline_s == 90
+
+
+def test_main_leaves_limits_alone_when_the_hosted_reranker_goes_first(
+    monkeypatch: pytest.MonkeyPatch, backend: FakeBackend
+) -> None:
+    import nyaya.api.app as app_module
+
+    base = load_settings(env_file=None)
+    base = base.model_copy(update={"rerank": base.rerank.model_copy(update={"primary": "cohere"})})
+    seen = []
+
+    def record_backend(settings):
+        seen.append(settings)
+        return backend
+
+    monkeypatch.setattr(app_module, "load_settings", lambda: base)
+    monkeypatch.setattr(app_module, "build_backend", record_backend)
+    monkeypatch.setattr(app_module.uvicorn, "run", lambda *_args, **_kwargs: None)
+    app_module.main([])
+    (settings,) = seen
+    assert settings is base
+
+
 def test_error_response_survives_a_versions_failure(
     client: TestClient, backend: FakeBackend
 ) -> None:

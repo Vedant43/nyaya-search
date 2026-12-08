@@ -151,7 +151,7 @@ class FakeReranker:
     def score(self, question, documents):
         self.calls += 1
         if self.fail:
-            raise RuntimeError("CUDA out of memory")
+            raise RuntimeError("out of memory")
         out = []
         for d in documents:
             out.append(next((s for key, s in self.scores.items() if key in d), 0.1))
@@ -580,7 +580,7 @@ def test_score_reranker_adapter_keeps_input_order():
 def test_unavailable_reranker_raises_so_the_fallback_runs():
     from nyaya.pipeline import _UnavailableReranker
 
-    deps, _ = make_deps(reranker=_UnavailableReranker("qwen", "no CUDA"))
+    deps, _ = make_deps(reranker=_UnavailableReranker("qwen", "model failed to load"))
     resp = ask(AskRequest(question="speedy trial bail"), deps)
     assert resp.versions.reranker_fallback_used is True
 
@@ -766,3 +766,140 @@ def test_ask_alone_never_fills_the_cache():
     ask(req(), deps)
     ask(req(), deps)
     assert len(cache) == 0 and deps.reranker.calls == 2
+
+
+# --- rewrite (the page's "Plain language" switch) ----------------------------------
+
+EVERYDAY = "I want to abort a baby, I am female i live in maharashtra is that fine or nah ?"
+LEGAL = (
+    "When is termination of pregnancy lawful under the Medical Termination of Pregnancy Act, 1971?"
+)
+
+
+def test_rewrite_returns_the_legal_question():
+    llm = FakeLLM({"legal_question": "  " + LEGAL + "\n"})
+    deps, traces = make_deps(llm=llm)
+    resp = rewrite(RewriteRequest(question=f"  {EVERYDAY} "), deps)
+    assert resp.question == EVERYDAY
+    assert resp.legal_question == LEGAL
+    assert resp.rewritten is True and resp.note is None
+    system, user = llm.calls[0]
+    assert "Never add a fact" in system and EVERYDAY in user
+    assert "total" in resp.timings_ms
+    assert traces == []  # /ask traces the question it is sent
+
+
+def test_rewrite_unchanged_question_is_not_marked_rewritten():
+    deps, _ = make_deps(llm=FakeLLM({"legal_question": LEGAL}))
+    resp = rewrite(RewriteRequest(question=LEGAL), deps)
+    assert resp.legal_question == LEGAL and resp.rewritten is False
+
+
+def test_rewrite_skips_the_llm_for_a_citation():
+    llm = FakeLLM({"legal_question": "something else"})
+    deps, _ = make_deps(llm=llm)
+    resp = rewrite(RewriteRequest(question="[2025] 1 S.C.R. 230"), deps)
+    assert resp.legal_question == "[2025] 1 S.C.R. 230" and resp.rewritten is False
+    assert resp.note == "a citation is searched as written"
+    assert llm.calls == []
+
+
+@pytest.mark.parametrize(
+    ("llm", "note"),
+    [
+        (None, "kept your words (the language model is unavailable)"),
+        (
+            FakeLLM(exc=LLMUnavailable("RateLimitError")),
+            "kept your words (the language model is unavailable)",
+        ),
+        (
+            FakeLLM(exc=LLMBadJSON("invalid JSON", "x")),
+            "kept your words (the rewrite was not usable)",
+        ),
+        (FakeLLM({"query": LEGAL}), "kept your words (the rewrite was not usable)"),
+        (FakeLLM({"legal_question": 42}), "kept your words (the rewrite was not usable)"),
+        (FakeLLM({"legal_question": "   "}), "kept your words (the rewrite was not usable)"),
+        (
+            FakeLLM({"legal_question": "word " * 100}),
+            "kept your words (the rewrite was not usable)",
+        ),
+    ],
+)
+def test_rewrite_falls_back_to_the_question(llm, note):
+    deps, _ = make_deps(llm=llm)
+    resp = rewrite(RewriteRequest(question=EVERYDAY), deps)
+    assert resp.legal_question == EVERYDAY
+    assert resp.rewritten is False and resp.note == note
+
+
+# --- reranker wiring (rerank.primary) ----------------------------------------------------
+
+
+def _with_primary(primary, key=None):
+    from pydantic import SecretStr
+
+    cfg = SETTINGS.model_copy(
+        update={"rerank": SETTINGS.rerank.model_copy(update={"primary": primary})}
+    )
+    return cfg.model_copy(
+        update={
+            "secrets": cfg.secrets.model_copy(
+                update={"openrouter_api_key": SecretStr(key) if key else None}
+            )
+        }
+    )
+
+
+def test_hosted_first_does_not_load_the_local_reranker(monkeypatch):
+    import threading
+
+    import nyaya.models.encoders as enc
+    from nyaya.pipeline import make_rerankers
+
+    def boom(*a, **k):
+        raise AssertionError("the local reranker must not load at startup")
+
+    monkeypatch.setattr(enc, "QwenReranker", boom)
+    primary, fallback, loaded = make_rerankers(_with_primary("cohere", "k"), threading.Lock())
+    assert loaded
+    assert primary.model == SETTINGS.rerank.fallback_model
+    assert fallback.model == SETTINGS.rerank.model
+
+
+def test_hosted_first_without_a_key_marks_models_not_loaded_and_defers_to_local():
+    import threading
+
+    from nyaya.pipeline import RerankFailed, make_rerankers
+
+    primary, fallback, loaded = make_rerankers(_with_primary("cohere"), threading.Lock())
+    assert not loaded
+    with pytest.raises(RerankFailed, match="not available"):
+        primary.score("q", ["a"])
+    assert fallback is not None
+
+
+def test_local_first_keeps_the_local_model_primary(monkeypatch):
+    import threading
+
+    import nyaya.models.encoders as enc
+    from nyaya.pipeline import make_rerankers
+
+    class Local:
+        model_name = "local-model"
+
+        def __init__(self, settings):
+            pass
+
+    monkeypatch.setattr(enc, "QwenReranker", Local)
+    primary, fallback, loaded = make_rerankers(_with_primary("qwen", "k"), threading.Lock())
+    assert loaded and primary.model == "local-model"
+    assert fallback.model == SETTINGS.rerank.fallback_model
+
+
+def test_thresholds_follow_the_primary_reranker():
+    from nyaya.pipeline import _other, _stored_threshold
+
+    stored = {"qwen": 0.4, "cohere": None}
+    assert _stored_threshold(stored, "qwen") == 0.4
+    assert _stored_threshold(stored, "cohere") == 1.0  # NULL refuses everything
+    assert _other("cohere") == "qwen" and _other("qwen") == "cohere"

@@ -412,6 +412,55 @@ def test_load_flow_success(tmp_path, settings):
     assert chunk_row[0] == "v1" and chunk_row[6] == ["1"]
 
 
+def test_load_releases_each_year_before_opening_models(tmp_path, settings, monkeypatch):
+    from nyaya.models import encoders
+
+    build = write_build(tmp_path / "build", CHUNKS)
+    (build / "judgments" / "2024.parquet").touch()
+    smoke = tmp_path / "smoke.jsonl"
+    write_smoke(smoke, smoke_questions())
+    events = []
+    previous = None
+
+    def read_year(_build, dim, year):
+        nonlocal previous
+        assert previous is None or previous() is None
+        events.append(f"read {year}")
+        data = ld.BuildData([], [], [], np.empty((0, dim)), [], [], [])
+        previous = weakref.ref(data)
+        return data
+
+    def copy_year(_conn, _version, _data):
+        events.append("copy")
+        return {"chunks": 1}
+
+    def make_engine(version):
+        assert previous() is None
+        events.append("bm25")
+        return engine_for(version)
+
+    def make_embedder(settings):
+        events.append("embedder")
+        return FakeEmbedder()
+
+    monkeypatch.setattr(ld, "_checked_build_year", read_year)
+    monkeypatch.setattr(ld, "copy_build", copy_year)
+    monkeypatch.setattr(encoders, "Embedder", make_embedder)
+    monkeypatch.setattr(encoders.RerankerChain, "from_settings", lambda _: WordCountReranker())
+    report = ld.load(
+        "v1",
+        build,
+        settings=smoke_settings(settings, 4),
+        conn=FakeConn(id_check_ok),
+        smoke_path=smoke,
+        engine_factory=make_engine,
+        years=[2024, 2025],
+    )
+    assert report.status == "ready"
+    assert report.counts == {"chunks": 2}
+    assert events == ["read 2024", "copy", "read 2025", "copy", "bm25", "embedder"]
+
+
 def test_load_flow_check_failure_leaves_building(tmp_path, settings):
     build = write_build(
         tmp_path / "build",

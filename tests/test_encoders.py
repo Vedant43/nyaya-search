@@ -279,7 +279,7 @@ class StubReranker:
     def rerank(self, query, documents, top_n):
         self.calls += 1
         if self.fail:
-            raise RuntimeError("CUDA out of memory")
+            raise RuntimeError("out of memory")
         return enc.top_results([float(len(d)) for d in documents], top_n)
 
 
@@ -295,7 +295,7 @@ def test_chain_falls_back_when_primary_raises():
     p, f = StubReranker("qwen", fail=True), StubReranker("cohere")
     out = enc.RerankerChain(p, f).rerank("q", ["a"], 1)
     assert out.fallback_used and out.kind == "cohere"
-    assert "CUDA out of memory" in out.primary_error
+    assert "out of memory" in out.primary_error
 
 
 def test_chain_without_fallback_raises():
@@ -326,14 +326,9 @@ def test_chain_from_settings_without_fallback_key(settings):
 # --- startup check -------------------------------------------------------------------
 
 
-def test_startup_check_requires_cuda(settings, tmp_path):
-    with pytest.raises(enc.EncoderCheckError, match="CUDA"):
-        enc.startup_check(settings, build_dir=tmp_path, cuda_available=lambda: False)
-
-
 def test_startup_check_without_reference(settings, tmp_path):
-    rep = enc.startup_check(settings, build_dir=tmp_path, cuda_available=lambda: True)
-    assert rep == {"cuda": True, "reference_checked": False, "min_cosine": None}
+    rep = enc.startup_check(settings, build_dir=tmp_path)
+    assert rep == {"reference_checked": False, "min_cosine": None}
 
 
 class FixedEmbedder:
@@ -360,58 +355,115 @@ def unit_rows(n, seed=0):
 def test_startup_check_reference_match(settings, tmp_path):
     vecs = unit_rows(5)
     write_reference(tmp_path, ["a", {"header": "H", "text": "b"}, "c", "d", "e"], vecs * 3.0)
-    rep = enc.startup_check(settings, FixedEmbedder(vecs), tmp_path, cuda_available=lambda: True)
+    rep = enc.startup_check(settings, FixedEmbedder(vecs), tmp_path)
     assert rep["reference_checked"] and rep["min_cosine"] == pytest.approx(1.0, abs=1e-5)
 
 
 def test_startup_check_reference_mismatch(settings, tmp_path):
     write_reference(tmp_path, ["a", "b"], unit_rows(2, seed=1))
     with pytest.raises(enc.EncoderCheckError, match="min cosine"):
-        enc.startup_check(
-            settings, FixedEmbedder(unit_rows(2, seed=2)), tmp_path, cuda_available=lambda: True
-        )
+        enc.startup_check(settings, FixedEmbedder(unit_rows(2, seed=2)), tmp_path)
 
 
 def test_startup_check_reference_bad_inputs(settings, tmp_path):
     write_reference(tmp_path, ["a", "b"], unit_rows(3))
     with pytest.raises(enc.EncoderCheckError, match="shape"):
-        enc.startup_check(
-            settings, FixedEmbedder(unit_rows(2)), tmp_path, cuda_available=lambda: True
-        )
+        enc.startup_check(settings, FixedEmbedder(unit_rows(2)), tmp_path)
     with pytest.raises(enc.EncoderCheckError, match="no embedder"):
-        enc.startup_check(settings, None, tmp_path, cuda_available=lambda: True)
+        enc.startup_check(settings, None, tmp_path)
 
 
 def test_startup_check_bad_passage_entry(settings, tmp_path):
     write_reference(tmp_path, [{"nope": 1}], unit_rows(1))
     with pytest.raises(enc.EncoderCheckError, match="each entry"):
-        enc.startup_check(
-            settings, FixedEmbedder(unit_rows(1)), tmp_path, cuda_available=lambda: True
-        )
+        enc.startup_check(settings, FixedEmbedder(unit_rows(1)), tmp_path)
 
 
-def test_startup_check_on_the_cpu_deployment(settings, tmp_path):
-    rep = enc.startup_check(
-        settings, build_dir=tmp_path, cuda_available=lambda: False, require_cuda=False
-    )
-    assert rep == {"cuda": False, "reference_checked": False, "min_cosine": None}
-
-
-def test_half_precision_only_on_the_gpu():
+def test_models_run_in_float32():
     import torch
 
-    assert enc._dtype("cuda") is torch.float16
-    assert enc._dtype("cuda:0") is torch.float16
-    assert enc._dtype("cpu") is torch.float32
+    assert enc._dtype() is torch.float32
 
 
-def test_device_switch_comes_from_the_environment(monkeypatch):
-    from nyaya.config import ConfigError, load_settings
+def test_load_and_probe_model_factories_default_to_cpu(monkeypatch, settings):
+    from nyaya.eval import wiring
 
-    monkeypatch.delenv("NYAYA_DEVICE", raising=False)
-    assert load_settings(env_file=None).secrets.nyaya_device == "cuda"
-    monkeypatch.setenv("NYAYA_DEVICE", "cpu")
-    assert load_settings(env_file=None).secrets.nyaya_device == "cpu"
-    monkeypatch.setenv("NYAYA_DEVICE", "tpu")
-    with pytest.raises(ConfigError, match="nyaya_device"):
-        load_settings(env_file=None)
+    class Model:
+        def __init__(self, settings, *, device="cpu"):
+            self.device = device
+
+    monkeypatch.setattr(enc, "Embedder", Model)
+    monkeypatch.setattr(enc, "QwenReranker", Model)
+    embedder, reranker = wiring.make_encoders(settings)
+    chain = enc.RerankerChain.from_settings(settings)
+    assert embedder.device == reranker.device == chain.primary.device == "cpu"
+
+
+# --- hosted reranker first (rerank.primary = "cohere") ---------------------------------
+
+
+def _hosted_first(settings):
+    return settings.model_copy(
+        update={"rerank": settings.rerank.model_copy(update={"primary": "cohere"})}
+    )
+
+
+def test_primary_defaults_to_the_local_reranker(settings):
+    assert settings.rerank.primary == "qwen"
+
+
+def test_primary_must_be_a_known_reranker():
+    from nyaya.config import Rerank
+
+    with pytest.raises(ValueError, match="primary"):
+        Rerank(model="m", revision="", instruction="i", fallback_model="f", primary="tpu")
+
+
+def test_chain_hosted_first_uses_the_hosted_model_and_keeps_local_for_failures(settings):
+    cfg = _hosted_first(settings)
+    hosted, local = StubReranker("cohere"), StubReranker("qwen")
+    chain = enc.RerankerChain.from_settings(
+        cfg, primary_factory=lambda: hosted, fallback_factory=lambda: local
+    )
+    assert chain.rerank("q", ["a"], 1).kind == "cohere"
+    assert local.calls == 0
+    hosted.fail = True
+    out = chain.rerank("q", ["a"], 1)
+    assert out.kind == "qwen" and out.fallback_used
+
+
+def test_chain_hosted_first_without_a_key_falls_back_to_the_local_model(settings, monkeypatch):
+    cfg = _hosted_first(settings)  # the fixture has no OPENROUTER_API_KEY
+    built = []
+
+    class Local(StubReranker):
+        def __init__(self, settings):
+            super().__init__("qwen")
+            built.append(1)
+
+    monkeypatch.setattr(enc, "QwenReranker", Local)
+    chain = enc.RerankerChain.from_settings(cfg)
+    assert chain.primary is None and "OPENROUTER_API_KEY" in chain.primary_error
+    assert built == []  # the lazy fallback has not loaded yet
+    out = chain.rerank("q", ["a"], 1)
+    assert out.kind == "qwen" and out.fallback_used and built == [1]
+    chain.rerank("q", ["a"], 1)
+    assert built == [1]  # loaded once
+
+
+def test_lazy_reranker_builds_once_and_only_when_used():
+    built = []
+
+    class Model(StubReranker):
+        def scores(self, query, documents):
+            return [1.0 for _ in documents]
+
+    def factory():
+        built.append(1)
+        return Model("qwen")
+
+    lazy = enc.LazyReranker("qwen", "qwen-model", factory)
+    assert built == [] and lazy.kind == "qwen" and lazy.model_name == "qwen-model"
+    assert lazy.rerank("q", ["a", "bb"], 1)[0].index == 1
+    assert lazy.scores("q", ["a", "bb"]) == [1.0, 1.0]
+    assert built == [1]
