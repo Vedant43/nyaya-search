@@ -557,6 +557,14 @@ def load(
     smoke: list[SmokeOutcome] = []
     smoke_file = Path(smoke_path)
     if smoke_file.exists():
+        log.info("preparing search checks for %s", version)
+        engine = engine_factory(version)
+        if embedder is None or reranker is None:
+            from nyaya.models.encoders import Embedder, RerankerChain
+
+            embedder = Embedder(settings)
+            reranker = RerankerChain.from_settings(settings)
+        log.info("running search smoke checks for %s", version)
         smoke_failures, smoke = smoke_check(
             read_smoke(smoke_file), engine_factory(version), embedder, reranker, settings
         )

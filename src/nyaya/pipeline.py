@@ -707,14 +707,65 @@ class _ScoreReranker:
 
 
 class _UnavailableReranker:
-    """Stands in for a local reranker that failed to load: every call goes to the fallback."""
+    """Stands in for a primary reranker that is not available: every call goes to the fallback."""
 
     def __init__(self, model: str, error: str) -> None:
         self.model = model
         self._error = error
 
     def score(self, question: str, documents: Sequence[str]) -> list[float]:
-        raise RerankFailed(f"local reranker not loaded: {self._error}")
+        raise RerankFailed(f"primary reranker not available: {self._error}")
+
+
+def _other(kind: str) -> str:
+    return "qwen" if kind == "cohere" else "cohere"
+
+
+def _stored_threshold(thresholds: Mapping[str, Any], kind: str) -> float:
+    """The version's refusal threshold for a reranker; NULL is read as 1.0 (refuse all)."""
+    value = thresholds[kind]
+    return float(value) if value is not None else 1.0
+
+
+def make_rerankers(settings: Settings, model_lock: threading.Lock) -> tuple[Any, Any, bool]:
+    """(primary, fallback, models_loaded) for `settings.rerank.primary`.
+
+    "qwen": the local model loads now; the hosted one is the fallback.
+    "cohere": the hosted one goes first and the local model is built only when a
+    hosted call fails, so the API starts fast and holds no reranker in memory.
+    """
+    from nyaya.models.encoders import CohereFallbackReranker, LazyReranker, QwenReranker
+
+    def local() -> Any:
+        return _ScoreReranker(QwenReranker(settings), model_lock)
+
+    def hosted() -> Any:
+        return _ScoreReranker(CohereFallbackReranker.from_settings(settings))
+
+    if settings.rerank.primary == "cohere":
+        models_loaded = True
+        try:
+            primary: Any = hosted()
+        except Exception as exc:
+            log.warning("hosted reranker not configured (%s); the local one will be used", exc)
+            primary = _UnavailableReranker(settings.rerank.fallback_model, str(exc))
+            models_loaded = False
+        lazy = LazyReranker("qwen", settings.rerank.model, lambda: QwenReranker(settings))
+        return primary, _ScoreReranker(lazy, model_lock), models_loaded
+
+    models_loaded = True
+    try:
+        primary = local()
+    except Exception as exc:
+        log.exception("local reranker failed to load; the fallback will be used")
+        primary = _UnavailableReranker(settings.rerank.model, f"{type(exc).__name__}: {exc}")
+        models_loaded = False
+    try:
+        fallback: Any = hosted()
+    except Exception as exc:
+        log.warning("fallback reranker not configured: %s", exc)
+        fallback = None
+    return primary, fallback, models_loaded
 
 
 class PerThreadEngine:
@@ -745,12 +796,7 @@ def build_deps(settings: Settings) -> Deps:  # pragma: no cover - needs the GPU 
     from nyaya import trace
     from nyaya.answer.llm_client import LLMClient
     from nyaya.link.aliases import find_citations
-    from nyaya.models.encoders import (
-        CohereFallbackReranker,
-        Embedder,
-        QwenReranker,
-        startup_check,
-    )
+    from nyaya.models.encoders import Embedder, startup_check
     from nyaya.search.bm25 import keyword_index
     from nyaya.search.expand import expand
     from nyaya.search.fusion import rrf
@@ -780,22 +826,10 @@ def build_deps(settings: Settings) -> Deps:  # pragma: no cover - needs the GPU 
             bm25=bm25,
         )
 
-    gpu = threading.Lock()
-    device = settings.secrets.nyaya_device  # NYAYA_DEVICE: "cuda" (default) or "cpu"
-    embedder = Embedder(settings, device=device)
-    startup_check(settings, embedder, require_cuda=device == "cuda")
-    models_loaded = True
-    try:
-        reranker: Any = _ScoreReranker(QwenReranker(settings, device=device), gpu)
-    except Exception as exc:
-        log.exception("local reranker failed to load; the fallback will be used")
-        reranker = _UnavailableReranker(settings.rerank.model, f"{type(exc).__name__}: {exc}")
-        models_loaded = False
-    try:
-        fallback: Any = _ScoreReranker(CohereFallbackReranker.from_settings(settings))
-    except Exception as exc:
-        log.warning("fallback reranker not configured: %s", exc)
-        fallback = None
+    model_lock = threading.Lock()
+    embedder = Embedder(settings)
+    startup_check(settings, embedder)
+    reranker, fallback, models_loaded = make_rerankers(settings, model_lock)
     try:
         llm: Any = LLMClient.from_settings(settings)
     except LLMUnavailable as exc:
@@ -813,7 +847,7 @@ def build_deps(settings: Settings) -> Deps:  # pragma: no cover - needs the GPU 
     return Deps(
         settings=settings,
         engine=PerThreadEngine(make_engine),
-        encoder=_QueryEncoder(embedder, gpu),
+        encoder=_QueryEncoder(embedder, model_lock),
         reranker=reranker,
         fallback_reranker=fallback,
         llm=llm,
@@ -822,8 +856,8 @@ def build_deps(settings: Settings) -> Deps:  # pragma: no cover - needs the GPU 
         rrf=rrf,
         expand=do_expand,
         index_version=version,
-        threshold_primary=float(thresholds["qwen"] if thresholds["qwen"] is not None else 1.0),
-        threshold_fallback=float(thresholds["cohere"] if thresholds["cohere"] is not None else 1.0),
+        threshold_primary=_stored_threshold(thresholds, settings.rerank.primary),
+        threshold_fallback=_stored_threshold(thresholds, _other(settings.rerank.primary)),
         write_trace=lambda record: trace.write_trace(open_conn, record),
         connect=open_conn,
         models_loaded=models_loaded,

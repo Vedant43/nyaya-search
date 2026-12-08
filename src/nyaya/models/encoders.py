@@ -1,27 +1,28 @@
 """Embedder, rerankers and the startup encoder check (design file 27).
 
 * `Embedder`: `embed.model` (Qwen3-Embedding-0.6B), or a model from
-  `embed.alternatives` (BAAI/bge-m3), fp16 on CUDA (fp32 with NYAYA_DEVICE=cpu),
-  normalised output. Queries get the model's query prefix; documents
+  `embed.alternatives` (BAAI/bge-m3), float32 on the CPU, normalised output.
+  Queries get the model's query prefix; documents
   ("header\\n\\ntext") get none.
 * `QwenReranker`: Qwen3-Reranker-0.6B through `transformers`
-  (`AutoModelForCausalLM`, fp16). Each (question, header + text) pair is
+  (`AutoModelForCausalLM`, float32 on the CPU). Each (question, header + text) pair is
   formatted with the model-card template and `rerank.instruction`; the score
   is the softmax probability of "yes" against "no" at the last position.
 * `CohereFallbackReranker`: Cohere Rerank through OpenRouter
   (`POST https://openrouter.ai/api/v1/rerank`, httpx).
 * `RerankerChain`: the primary, with the fallback used only when the primary
   failed to load or raises.
-* `startup_check()`: CUDA is present, and (for a Kaggle-embedded index) the
-  reference vectors match the local embedder.
+* `startup_check()`: for a Kaggle-embedded index, the reference vectors match the
+  local embedder.
 
-The model objects are injectable, so the logic is tested without a GPU.
+The model objects are injectable, so the logic is tested without downloading any model.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -54,11 +55,11 @@ def _revision(rev: str) -> str | None:
     return rev or None
 
 
-def _dtype(device: str) -> Any:
-    """float16 on the GPU; float32 on the CPU, where half precision is slow or unsupported."""
+def _dtype() -> Any:
+    """float32: the models run on the CPU, where half precision is slow or unsupported."""
     import torch
 
-    return torch.float16 if device.startswith("cuda") else torch.float32
+    return torch.float32
 
 
 # --- embedder ----------------------------------------------------------------------
@@ -121,7 +122,7 @@ class Embedder:
         self,
         settings: Settings,
         model: _Encoder | None = None,
-        device: str = "cuda",
+        device: str = "cpu",
         model_name: str | None = None,
     ):
         self.settings = settings
@@ -136,7 +137,7 @@ class Embedder:
                 self.model_name,
                 revision=_revision(self.profile.revision),
                 device=device,
-                model_kwargs={"dtype": _dtype(device)},
+                model_kwargs={"dtype": _dtype()},
                 processor_kwargs={"padding_side": self.profile.padding_side},
             )
         self.model = model
@@ -221,7 +222,7 @@ class QwenReranker:
         *,
         model: Any = None,
         tokenizer: Any = None,
-        device: str = "cuda",
+        device: str = "cpu",
         batch_size: int | None = None,
         max_length: int = 8192,
         attn_implementation: str | None = ATTN_IMPLEMENTATION,
@@ -241,7 +242,7 @@ class QwenReranker:
             extra = {"attn_implementation": attn_implementation} if attn_implementation else {}
             model = (
                 AutoModelForCausalLM.from_pretrained(
-                    self.model_name, revision=rev, dtype=_dtype(device), **extra
+                    self.model_name, revision=rev, dtype=_dtype(), **extra
                 )
                 .to(device)
                 .eval()
@@ -370,6 +371,34 @@ class CohereFallbackReranker:
         return parse_rerank_response(data, len(documents))[:top_n]
 
 
+class LazyReranker:
+    """A reranker that is built on its first use, not when the process starts.
+
+    Used for the local model when the hosted reranker goes first: the model is
+    only loaded (and its memory only used) if a hosted call fails.
+    """
+
+    def __init__(self, kind: str, model_name: str, factory: Callable[[], Any]) -> None:
+        self.kind = kind
+        self.model_name = model_name
+        self._factory = factory
+        self._inner: Any = None
+        self._lock = threading.Lock()
+
+    def _get(self) -> Any:
+        with self._lock:
+            if self._inner is None:
+                log.info("loading %s on first use", self.model_name)
+                self._inner = self._factory()
+            return self._inner
+
+    def rerank(self, query: str, documents: Sequence[str], top_n: int) -> list[RerankResult]:
+        return self._get().rerank(query, documents, top_n)
+
+    def scores(self, query: str, documents: Sequence[str]) -> list[float]:
+        return self._get().scores(query, documents)
+
+
 @dataclass(frozen=True)
 class RerankOutcome:
     results: list[RerankResult]
@@ -402,18 +431,27 @@ class RerankerChain:
         primary_factory: Callable[[], Reranker] | None = None,
         fallback_factory: Callable[[], Reranker] | None = None,
     ) -> RerankerChain:
+        hosted_first = settings.rerank.primary == "cohere"
+
+        def local() -> Reranker:
+            return QwenReranker(settings)
+
+        def hosted() -> Reranker:
+            return CohereFallbackReranker.from_settings(settings)
+
+        def lazy_local() -> Reranker:
+            return LazyReranker("qwen", settings.rerank.model, local)
+
         primary: Reranker | None = None
         error: str | None = None
         try:
-            primary = (primary_factory or (lambda: QwenReranker(settings)))()
+            primary = (primary_factory or (hosted if hosted_first else local))()
         except Exception as exc:  # any load failure means the fallback is used
             error = f"{type(exc).__name__}: {exc}"
-            log.warning("local reranker failed to load; using the fallback: %s", error)
+            log.warning("primary reranker not available; using the fallback: %s", error)
         fallback: Reranker | None = None
         try:
-            fallback = (
-                fallback_factory or (lambda: CohereFallbackReranker.from_settings(settings))
-            )()
+            fallback = (fallback_factory or (lazy_local if hosted_first else hosted))()
         except Exception as exc:
             log.warning("fallback reranker not configured: %s", exc)
         return cls(primary, fallback, error)
@@ -464,28 +502,17 @@ def startup_check(
     settings: Settings,
     embedder: Embedder | None = None,
     build_dir: Path | str | None = None,
-    *,
-    cuda_available: Callable[[], bool] | None = None,
-    require_cuda: bool = True,
 ) -> dict[str, Any]:
-    """Assert CUDA (unless `require_cuda` is False: the CPU deployment), then compare
-    Kaggle reference vectors when they exist.
+    """Compare Kaggle reference vectors with the local embedder when they exist.
 
-    Returns a small report: {"cuda": bool, "reference_checked": bool,
-    "min_cosine": float | None}. Raises EncoderCheckError on failure.
+    Returns a small report: {"reference_checked": bool, "min_cosine": float | None}.
+    Raises EncoderCheckError on failure.
     """
-    if cuda_available is None:
-        import torch
-
-        cuda_available = torch.cuda.is_available
-    cuda = bool(cuda_available())
-    if require_cuda and not cuda:
-        raise EncoderCheckError("CUDA is not available; the encoders need the local GPU")
     build = Path(build_dir) if build_dir is not None else Path(settings.paths.build)
     ref_dir = build / REFERENCE_DIR
     passages, vectors = ref_dir / "passages.json", ref_dir / "vectors.npy"
     if not (passages.exists() and vectors.exists()):
-        return {"cuda": cuda, "reference_checked": False, "min_cosine": None}
+        return {"reference_checked": False, "min_cosine": None}
     if embedder is None:
         raise EncoderCheckError("reference vectors exist but no embedder was given")
     texts = _reference_texts(passages)
@@ -504,4 +531,4 @@ def startup_check(
             f"local embedder disagrees with the Kaggle reference vectors: min cosine {worst:.5f}"
             f" < {settings.encoder_check.min_cosine}"
         )
-    return {"cuda": cuda, "reference_checked": True, "min_cosine": worst}
+    return {"reference_checked": True, "min_cosine": worst}

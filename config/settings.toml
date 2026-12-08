@@ -158,6 +158,10 @@ model = "Qwen/Qwen3-Reranker-0.6B"
 revision = "e61197ed45024b0ed8a2d74b80b4d909f1255473"  # Hugging Face commit, pinned 2026-11-13
 instruction = "Given a legal research question, judge whether this Supreme Court judgment passage helps answer it"
 fallback_model = "cohere/rerank-5-fast"
+# "qwen": local Qwen first, hosted Cohere only if it fails (slow on a CPU).
+# "cohere": hosted Cohere first (needs OPENROUTER_API_KEY), local Qwen loaded only
+# if the hosted call fails. Tune its threshold first: nyaya-eval tune-threshold.
+primary = "qwen"
 
 # Local encoder run-time settings (RTX 2060, 6 GB).
 [encoders]
@@ -169,7 +173,7 @@ max_tokens = 8000         # G6 over_model_limit: embedded text longer than this 
 keyword_k = 50
 vector_k = 50
 rrf_k = 60
-rerank_candidates = 50  # 100 took ~7.4 s on the RTX 2060 (decision 2026-11-13)
+rerank_candidates = 50  # 100 was too slow (decision 2026-11-13)
 final_k = 8
 ef_search = 100
 expand_rank_offset = 0.5
@@ -258,7 +262,7 @@ max_contexts = 8          # retrieved passages per question, in rank order (retr
 answer_relevancy = true   # false skips it, and no embedding model is loaded
 strictness = 3            # questions generated per answer for answer relevancy
 embed_model = "sentence-transformers/all-MiniLM-L6-v2"  # small, CPU-friendly
-embed_device = "cpu"      # never the GPU: the build may be using it
+embed_device = "cpu"
 
 [lawyer]
 sample_size = 30

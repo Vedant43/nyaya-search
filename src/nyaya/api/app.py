@@ -248,6 +248,27 @@ def main(argv: Sequence[str] | None = None) -> None:
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO)
     settings = load_settings()
+    if settings.rerank.primary == "qwen":
+        # the local reranker runs on the CPU: fewer passages, a longer timeout
+        profile = settings.cpu_api
+        candidates = min(settings.retrieval.rerank_candidates, profile.rerank_candidates)
+        settings = settings.model_copy(
+            update={
+                "retrieval": settings.retrieval.model_copy(
+                    update={"rerank_candidates": candidates}
+                ),
+                "timeouts": settings.timeouts.model_copy(
+                    update={"request_s": profile.request_s, "answer_deadline_s": profile.request_s}
+                ),
+            }
+        )
+        log.info(
+            "CPU API: reranking up to %d passages, request timeout %d s",
+            candidates,
+            profile.request_s,
+        )
+    else:
+        log.info("hosted reranker first: the regular retrieval and timeout settings apply")
     app = create_app(build_backend(settings), settings=settings)
     uvicorn.run(app, host=args.host, port=args.port)
 

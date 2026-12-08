@@ -77,7 +77,12 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--dataset", type=Path, default=DATASETS_DIR / "dev_v1.jsonl")
     r.add_argument("--methods", default=",".join(METHODS))
     r.add_argument("--index-version", default=None, help="default: the active version")
-    r.add_argument("--reranker", choices=["qwen", "cohere"], default="qwen")
+    r.add_argument(
+        "--reranker", choices=["qwen", "cohere"], default=None, help="default: rerank.primary"
+    )
+    r.add_argument(
+        "--rerank-candidates", type=int, default=None, help="default: retrieval.rerank_candidates"
+    )
 
     s = sub.add_parser("size-steps", help="G4: metrics at nested index sizes")
     s.add_argument("--dataset", type=Path, default=DATASETS_DIR / "dev_v1.jsonl")
@@ -217,7 +222,8 @@ def cmd_retrieval(args: argparse.Namespace, settings: Settings) -> int:
     methods = _methods(args.methods)
     with _connect(settings) as conn:
         version = args.index_version or active_version(conn)
-        embedder, reranker = make_encoders(settings, args.reranker)
+        reranker_name = args.reranker or settings.rerank.primary
+        embedder, reranker = make_encoders(settings, reranker_name)
         retriever, engine = make_engine_retriever(
             settings, index_version=version, embedder=embedder, reranker=reranker
         )
@@ -226,7 +232,11 @@ def cmd_retrieval(args: argparse.Namespace, settings: Settings) -> int:
         run_id, path = save_run(
             "retrieval",
             metrics,
-            config={"methods": methods, "reranker": args.reranker},
+            config={
+                "methods": methods,
+                "reranker": reranker_name,
+                "rerank_candidates": settings.retrieval.rerank_candidates,
+            },
             dataset_version=args.dataset.stem,
             index_version=version,
             conn=conn,

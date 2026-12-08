@@ -168,6 +168,10 @@ class Rerank(_Section):
     revision: str
     instruction: str
     fallback_model: str
+    # Which reranker scores first: "qwen" (the local model, with the hosted one
+    # as fallback) or "cohere" (the hosted one, with the local model loaded only
+    # if a hosted call fails). The refusal threshold follows the one that scored.
+    primary: Literal["qwen", "cohere"] = "qwen"
 
 
 class Encoders(_Section):
@@ -327,9 +331,6 @@ class Secrets(BaseSettings):
     kaggle_key: SecretStr | None = None
     kaggle_api_token: SecretStr | None = None
     hf_home: str | None = None
-    # where the API runs the embedder and reranker: the local GPU, or the CPU
-    # (the Docker image; slower, for demos without a GPU)
-    nyaya_device: Literal["cuda", "cpu"] = "cuda"
 
 
 class Settings(_Section):
