@@ -79,9 +79,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--dataset", type=Path, default=DATASETS_DIR / "dev_v1.jsonl")
     r.add_argument("--methods", default=",".join(METHODS))
     r.add_argument("--index-version", default=None, help="default: the active version")
-    r.add_argument(
-        "--reranker", choices=["qwen", "cohere"], default=None, help="default: rerank.primary"
-    )
+    r.add_argument("--reranker", choices=["qwen", "cohere"], default="qwen")
     r.add_argument(
         "--rerank-candidates", type=int, default=None, help="default: retrieval.rerank_candidates"
     )
@@ -102,6 +100,9 @@ def build_parser() -> argparse.ArgumentParser:
     h.add_argument("--unanswerable", type=Path, default=DATASETS_DIR / "unanswerable_v1.jsonl")
     h.add_argument("--rerankers", default="qwen,cohere")
     h.add_argument("--dry-run", action="store_true", help="report only; do not write")
+    h.add_argument(
+        "--rerank-candidates", type=int, default=None, help="default: retrieval.rerank_candidates"
+    )
 
     a = sub.add_parser("answers", help="G1, G2, G5, G8, G9 answer evaluation (Phase 3)")
     a.add_argument("--dev", type=Path, default=DATASETS_DIR / "dev_v1.jsonl")
@@ -116,6 +117,9 @@ def build_parser() -> argparse.ArgumentParser:
     lat.add_argument("--dataset", type=Path, default=DATASETS_DIR / "dev_v1.jsonl")
     lat.add_argument("--count", type=int, default=None, help="default: latency.query_count")
     lat.add_argument("--warmup", type=int, default=None, help="default: latency.warmup")
+    lat.add_argument(
+        "--rerank-candidates", type=int, default=None, help="default: retrieval.rerank_candidates"
+    )
 
     jv = sub.add_parser("judge-validate", help="Cohen's kappa of the judge (Phase 3)")
     jv.add_argument("--labels", type=Path, default=DATASETS_DIR / "hand_labels_v1.jsonl")
@@ -232,7 +236,19 @@ def _connect(settings: Settings) -> Any:
     return connect(settings, autocommit=True)
 
 
+def _rerank_override(args: argparse.Namespace, settings: Settings) -> Settings:
+    """Settings with --rerank-candidates applied, when it was given."""
+    n = getattr(args, "rerank_candidates", None)
+    if n is None:
+        return settings
+    if n < 1:
+        raise ValueError(f"--rerank-candidates must be at least 1, got {n}")
+    retrieval = settings.retrieval.model_copy(update={"rerank_candidates": n})
+    return settings.model_copy(update={"retrieval": retrieval})
+
+
 def cmd_retrieval(args: argparse.Namespace, settings: Settings) -> int:
+    settings = _rerank_override(args, settings)
     from nyaya.eval.retrieval import evaluate
     from nyaya.eval.runs import save_run
     from nyaya.eval.wiring import active_version, make_encoders, make_engine_retriever
@@ -253,7 +269,7 @@ def cmd_retrieval(args: argparse.Namespace, settings: Settings) -> int:
             metrics,
             config={
                 "methods": methods,
-                "reranker": reranker_name,
+                "reranker": args.reranker,
                 "rerank_candidates": settings.retrieval.rerank_candidates,
             },
             dataset_version=args.dataset.stem,
@@ -340,6 +356,7 @@ def cmd_bm25_trigger(args: argparse.Namespace, settings: Settings) -> int:
 
 
 def cmd_tune_threshold(args: argparse.Namespace, settings: Settings) -> int:
+    settings = _rerank_override(args, settings)
     from nyaya.eval.runs import save_run
     from nyaya.eval.threshold import as_dict, tune, write_thresholds
     from nyaya.eval.wiring import active_version, make_encoders, make_engine_retriever
@@ -532,6 +549,7 @@ def _finish_answers(
 
 
 def cmd_latency(args: argparse.Namespace, settings: Settings) -> int:
+    settings = _rerank_override(args, settings)
     from nyaya.eval import latency as L
     from nyaya.eval.answers import instrument
     from nyaya.eval.ratelimit import PausableClock, Throttle
