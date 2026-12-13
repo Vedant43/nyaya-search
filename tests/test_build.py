@@ -148,16 +148,6 @@ def test_parse_years():
         b.parse_years(" , ")
 
 
-def test_token_batches_respect_budget_and_cover_everything():
-    lengths = [10, 500, 30, 2000, 40, 40, 900]
-    batches = b.token_batches(lengths, budget=1000, max_batch=3)
-    assert sorted(i for bt in batches for i in bt) == list(range(len(lengths)))
-    for bt in batches:
-        assert len(bt) <= 3
-        assert len(bt) == 1 or len(bt) * max(lengths[i] for i in bt) <= 1000
-    assert batches[0] == [3]  # longest first, alone when over budget
-
-
 def test_opinion_judges_adds_author():
     assert b.opinion_judges({"judges": ["A"], "author_judge": "B"}) == ["A", "B"]
     assert b.opinion_judges({"judges": ["A"], "author_judge": "A"}) == ["A"]
@@ -267,73 +257,27 @@ def test_tokens_not_counted_fails_the_gate(tmp_path, settings, pdfs):
     assert exc.value.code == b.G6_EXIT_CODE
 
 
-# --- embed, then the loader reads it -----------------------------------------------------
+# --- imported build files --------------------------------------------------------------
 
 
-class FakeEmbedder:
-    def __init__(self):
-        self.calls = 0
-
-    def embed_documents(self, texts, batch_size=16):
-        self.calls += 1
-        rng = np.random.default_rng(len(texts))
-        v = rng.normal(size=(len(texts), DIM)).astype(np.float32)
-        return v / np.linalg.norm(v, axis=1, keepdims=True)
-
-
-def test_embed_writes_vectors_the_loader_accepts(built, settings):
+def test_loader_accepts_imported_vectors(built, settings):
     paths, _, _ = built
-    fake = FakeEmbedder()
-    (rep,) = b.embed(settings, [2025], paths=paths, embedder=fake, count_tokens=len)
-    assert rep.chunks > 0 and not rep.skipped
-    ids = paths.vector_ids(2025).read_text().split()
-    chunk_ids = [c.chunk_id for c in loader.read_chunks(paths.root)]
-    assert ids == chunk_ids
-    vecs = np.load(paths.vectors(2025))
-    assert vecs.shape == (len(ids), DIM) and np.allclose(np.linalg.norm(vecs, axis=1), 1, atol=1e-5)
+    ids, texts = b.read_chunk_texts(paths.chunks(2025))
+    paths.vectors(2025).parent.mkdir()
+    np.save(paths.vectors(2025), np.eye(len(ids), DIM, dtype=np.float32))
+    paths.vector_ids(2025).write_text("\n".join(ids) + "\n", encoding="utf-8")
+    stamp = b.embed_stamp(settings, ids, [b.text_hash(text) for text in texts])
+    paths.stamp("embed", 2025).write_text(json.dumps(stamp), encoding="utf-8")
 
+    assert b.imported_embedding_errors(settings, paths, [2025]) == []
     data = loader.read_build(paths.root, DIM, years=[2025])
     assert loader.check_ids([c.chunk_id for c in data.chunks], data.vector_ids) == []
     assert loader.check_g6(paths.root / "chunk_metrics.json", settings) == []
     assert {a[2] for a in data.aliases} <= data.paths
 
-    # finished: skipped; force: re-embedded
-    calls = fake.calls
-    (again,) = b.embed(settings, [2025], paths=paths, embedder=fake, count_tokens=len)
-    assert again.skipped and fake.calls == calls
-    b.embed(settings, [2025], paths=paths, embedder=fake, count_tokens=len, force=True)
-    assert fake.calls > calls
 
-
-def test_embed_redoes_a_year_whose_chunks_changed(built, settings):
+def test_loader_reads_only_the_requested_years(built):
     paths, _, _ = built
-    fake = FakeEmbedder()
-    b.embed(settings, [2025], paths=paths, embedder=fake, count_tokens=len)
-    lines = paths.chunks(2025).read_text(encoding="utf-8").splitlines()
-    paths.chunks(2025).write_text("\n".join(lines[:-1]) + "\n", encoding="utf-8")
-    calls = fake.calls
-    before = dict(
-        zip(paths.vector_ids(2025).read_text().split(), np.load(paths.vectors(2025)), strict=True)
-    )
-    (rep,) = b.embed(settings, [2025], paths=paths, embedder=fake, count_tokens=len)
-    # a dropped chunk needs no new vector: every other row is reused
-    assert not rep.skipped and rep.chunks == 0 and fake.calls == calls
-    ids = paths.vector_ids(2025).read_text().split()
-    assert len(ids) == len(lines) - 1
-    vecs = np.load(paths.vectors(2025))
-    assert all(np.array_equal(before[i], v) for i, v in zip(ids, vecs, strict=True))
-
-    # one changed text: only that chunk is embedded again
-    rec = ChunkRecord.model_validate_json(lines[0])
-    lines[0] = rec.model_copy(update={"header": rec.header + " (edited)"}).model_dump_json()
-    paths.chunks(2025).write_text("\n".join(lines[:-1]) + "\n", encoding="utf-8")
-    (rep,) = b.embed(settings, [2025], paths=paths, embedder=fake, count_tokens=len)
-    assert rep.chunks == 1 and fake.calls == calls + 1
-
-
-def test_loader_reads_only_the_requested_years(built, settings):
-    paths, _, _ = built
-    b.embed(settings, [2025], paths=paths, embedder=FakeEmbedder(), count_tokens=len)
     with pytest.raises(ValueError, match="no judgment files"):
         loader.read_build(paths.root, DIM, years=[2019])
 
@@ -348,8 +292,10 @@ def test_chunk_records_round_trip(built):
 def test_cli_parser_accepts_the_documented_commands():
     p = b.build_parser()
     assert p.parse_args(["parse-chunk", "--years", "2010-2026"]).years[-1] == 2026
-    assert p.parse_args(["embed", "--years", "2025"]).years == [2025]
     assert p.parse_args(["load", "--version", "v1"]).years is None
     bm = p.parse_args(["bm25", "--version", "v1", "--force"])
     assert (bm.command, bm.version, bm.force) == ("bm25", "v1", True)
-    assert p.parse_args(["run", "--years", "2025", "--version", "v1"]).workers == 1
+    assert p.parse_args(["activate", "--version", "v1"]).version == "v1"
+    for command in ("embed", "run"):
+        with pytest.raises(SystemExit):
+            p.parse_args([command, "--years", "2025"])

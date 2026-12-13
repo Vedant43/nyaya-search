@@ -168,7 +168,7 @@ def probe_version(
 ) -> tuple[dict[str, Any], list[str]]:
     """Run the probes on `version` with the Qwen reranker and save an eval run.
 
-    Loads the embedder and reranker (GPU). Returns the printed report and the
+    Loads the query embedder and reranker. Returns the printed report and the
     failed bounds (empty: passed).
     """
     from nyaya.eval import runs, wiring

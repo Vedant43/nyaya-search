@@ -284,10 +284,3 @@ def test_skip_probes_activates_without_the_check(gate):
     gate.failures = ["would fail"]
     assert build.main(["activate", "--version", "v2", "--skip-probes"]) == 0
     assert gate.calls == [("activate", "v2")]
-
-
-def test_run_accepts_skip_probes():
-    args = build.build_parser().parse_args(
-        ["run", "--years", "2025", "--version", "v1", "--skip-probes"]
-    )
-    assert args.skip_probes is True

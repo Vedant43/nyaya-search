@@ -6,10 +6,9 @@ Each embedder is paired with Qwen3-Reranker-0.6B and run on `dev_v1` over the
 *   recall@50 of the embedder alone, and recall@5 after reranking its top
     `retrieval.rerank_candidates`, at judgment and paragraph level, with the
     scoring rules of nyaya.eval.retrieval;
-*   encode throughput (chunks per second) on the local GPU;
-*   peak GPU memory while encoding.
+*   encode throughput and peak GPU memory from the Kaggle report.
 
-Document vectors can instead come from a Kaggle run (kaggle/embed_corpus.py):
+Document vectors come from a Kaggle run (kaggle/embed_corpus.py):
 `--vectors MODEL=DIR` reads DIR/vectors/<year>.npy (+ .ids.txt), checks DIR's
 reference vectors against the local embedder (as startup_check does), and
 takes throughput and memory from DIR/embed_report.json. Queries are always
@@ -18,7 +17,6 @@ embedded locally, with the model's query prefix.
 The results are written to docs/model_selection.md. The author chooses; the
 choice is then written to config/settings.toml by hand.
 
-    uv run python scripts/select_models.py --year 2025
     uv run python scripts/select_models.py --year 2025 \\
         --vectors Qwen/Qwen3-Embedding-0.6B=kaggle_out/Qwen__Qwen3-Embedding-0.6B \\
         --vectors BAAI/bge-m3=kaggle_out/BAAI__bge-m3
@@ -29,7 +27,6 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-import time
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -115,29 +112,6 @@ def load_build(build_dir: Path, year: int) -> InMemoryEngine:
     return InMemoryEngine(chunks, dict(links))
 
 
-def encode(settings, model_name: str, docs: list[str], queries: list[str], batch: int):
-    """Encode on CUDA at fp16 with nyaya's Embedder (the model's padding side and
-    query prefix). Returns doc vectors, query vectors, chunks/s, peak MiB."""
-    import torch
-
-    from nyaya.models.encoders import Embedder
-
-    assert torch.cuda.is_available(), "CUDA is required for the throughput measurement"
-    base = torch.cuda.memory_allocated()  # the reranker, already loaded, is not counted
-    embedder = Embedder(settings, model_name=model_name)
-    torch.cuda.reset_peak_memory_stats()
-    torch.cuda.synchronize()
-    t0 = time.perf_counter()
-    dv = embedder.embed_documents(docs, batch_size=batch)
-    torch.cuda.synchronize()
-    seconds = time.perf_counter() - t0
-    peak_mib = (torch.cuda.max_memory_allocated() - base) / 2**20
-    qv = np.stack([embedder.embed_query(q) for q in queries])
-    del embedder
-    torch.cuda.empty_cache()
-    return dv, qv, len(docs) / seconds, peak_mib
-
-
 def parse_vectors_args(values: Sequence[str]) -> dict[str, Path]:
     """`MODEL=DIR` pairs -> {model: DIR}."""
     out: dict[str, Path] = {}
@@ -180,21 +154,20 @@ def kaggle_run_stats(vdir: Path) -> dict[str, Any]:
 
 def kaggle_vectors(settings, model_name: str, vdir: Path, year: int, ids, queries):
     """Kaggle document vectors, checked against the local embedder, plus local query vectors."""
-    import torch
-
     from nyaya.models.encoders import Embedder, embed_profile, startup_check
 
     profile = embed_profile(settings, model_name)
     dv = kaggle_doc_vectors(vdir, year, ids, profile.dim)
-    embedder = Embedder(settings, model_name=model_name)
+    device = settings.secrets.nyaya_device
+    embedder = Embedder(settings, model_name=model_name, device=device)
     embed = settings.embed.model_copy(update={"dim": profile.dim})
-    check = startup_check(settings.model_copy(update={"embed": embed}), embedder, vdir)
+    check = startup_check(
+        settings.model_copy(update={"embed": embed}), embedder, vdir, require_cuda=device == "cuda"
+    )
     if not check["reference_checked"]:
         raise SystemExit(f"{vdir}: no vectors/reference files to check the local embedder with")
     print(f"{model_name}: Kaggle reference vectors match, min cosine {check['min_cosine']:.5f}")
     qv = np.stack([embedder.embed_query(q) for q in queries])
-    del embedder
-    torch.cuda.empty_cache()
     return dv, qv
 
 
@@ -224,7 +197,7 @@ def render_report(results: dict[str, dict[str, Any]], *, dataset: str, year: int
             f"| {s['exact_rerank']['paragraph']['recall@5']:.3f} "
             f"| {s['exact_rerank']['judgment']['mrr']:.3f} "
             f"| {_num(r.get('chunks_per_s'), '.1f')} | {_num(r.get('peak_mib'), '.0f')} "
-            f"| {r.get('device', 'local GPU')} |"
+            f"| {r.get('device', 'Kaggle')} |"
         )
     lines += [
         "",
@@ -246,23 +219,25 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--vectors",
         action="append",
-        default=[],
+        required=True,
         metavar="MODEL=DIR",
         help="document vectors for MODEL from a Kaggle run (repeatable)",
     )
-    ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--out", type=Path, default=REPO / "docs" / "model_selection.md")
     ap.add_argument("--build", type=Path, default=None, help="build directory (default: config)")
     args = ap.parse_args(argv)
 
     from nyaya.eval.wiring import rerank_fn
-    from nyaya.models.encoders import QwenReranker, document_text, embed_profiles
+    from nyaya.models.encoders import QwenReranker, embed_profiles
 
     settings = load_settings()
     vectors = parse_vectors_args(args.vectors)
     models = [m.strip() for m in args.models.split(",") if m.strip()] or [
         p.model for p in embed_profiles(settings)
     ]
+    missing = [model for model in models if model not in vectors]
+    if missing:
+        ap.error(f"provide Kaggle output with --vectors MODEL=DIR for {', '.join(missing)}")
     engine = load_build(args.build or REPO / settings.paths.build, args.year)
     items = [
         i
@@ -273,18 +248,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"no answerable {args.year} questions in {args.dataset}", file=sys.stderr)
         return 2
     ids = list(engine.chunks)
-    docs = [document_text(engine.chunks[i].header, engine.chunks[i].text) for i in ids]
     questions = [i.question for i in items]
-    rerank = rerank_fn(QwenReranker(settings))
+    rerank = rerank_fn(QwenReranker(settings, device=settings.secrets.nyaya_device))
 
     results: dict[str, dict[str, Any]] = {}
     for name in models:
-        if name in vectors:
-            dv, qv = kaggle_vectors(settings, name, vectors[name], args.year, ids, questions)
-            stats = kaggle_run_stats(vectors[name])
-        else:
-            dv, qv, rate, peak = encode(settings, name, docs, questions, args.batch)
-            stats = {"chunks_per_s": rate, "peak_mib": peak, "device": "local GPU"}
+        dv, qv = kaggle_vectors(settings, name, vectors[name], args.year, ids, questions)
+        stats = kaggle_run_stats(vectors[name])
         retriever = VectorRetriever(
             ids=ids,
             doc_vecs=dv,

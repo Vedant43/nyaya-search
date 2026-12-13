@@ -2,7 +2,7 @@
 
 **Cited legal research over Indian Supreme Court judgments, where code, not the model, checks every quote.**
 
-Nyaya Search answers a lawyer's research question from the 2010–2026 judgments of the Supreme Court of India. Each sentence of an answer cites a retrieved passage and quotes it word for word, and a citation check written in code confirms that each quote really is in that passage before the sentence is shown. A sentence that fails the check is hidden, and its case name and citation are never shown. When the evidence is too weak, the system refuses ("no relevant judgment found") instead of guessing. It runs on one PC with a 6 GB GPU, using free tools: PostgreSQL with pgvector, local Qwen3 embedding and reranking models, and a free hosted LLM.
+Nyaya Search answers a lawyer's research question from the 2010–2026 judgments of the Supreme Court of India. Each sentence of an answer cites a retrieved passage and quotes it word for word, and a citation check written in code confirms that each quote really is in that passage before the sentence is shown. A sentence that fails the check is hidden, and its case name and citation are never shown. When the evidence is too weak, the system refuses ("no relevant judgment found") instead of guessing. Kaggle generates the corpus embeddings. A CPU laptop builds and serves the index using PostgreSQL with pgvector, Qwen3 query models, and a hosted LLM.
 
 ![Nyaya Search: a cited answer beside its ranked source passages](docs/img/nyaya-search.png)
 
@@ -23,7 +23,7 @@ flowchart TD
         B --> C["Parse by layout era<br/>PyMuPDF words + coordinates;<br/>drop margin letters, running heads, page numbers"]
         C --> D["Zone<br/>header · issue · headnotes (Held) · judgment · opinions"]
         D --> E["Chunk<br/>opinion → numbered paragraph → size pass"]
-        E --> F["Embed<br/>Qwen3-Embedding-0.6B (local GPU)"]
+        E --> F["Embed<br/>Qwen3-Embedding-0.6B (Kaggle GPU)"]
         F --> G[("PostgreSQL 17<br/>pgvector HNSW + full-text tsvector")]
         G --> BM[("BM25 index<br/>build/bm25/(version)")]
     end
@@ -71,39 +71,42 @@ The corpus is the AWS Open Data dataset **[Indian Supreme Court Judgments](https
 
 ## Quickstart
 
-Requirements: Python 3.12 with [uv](https://docs.astral.sh/uv/), Docker, and an NVIDIA GPU for the build (the author uses an RTX 2060 with 6 GB). The API can also run on the CPU in Docker (see below).
+Requirements: Python 3.12 with [uv](https://docs.astral.sh/uv/), Docker, and a Kaggle account with GPU and Internet access for corpus embeddings. The laptop prepares passages, loads the database, runs the checks, and serves the API on CPU.
 
 ```bash
-# 1. Install
-uv sync --extra dev --extra eval
-cp .env.example .env            # then fill in the LLM key; DATABASE_URL works as is
-
-# 2. Database (PostgreSQL 17 + pgvector), then the migrations
-docker compose up -d db
+uv sync --locked --extra dev --extra eval --extra kaggle
+cp .env.example .env
+docker compose up -d --wait db
 uv run python -m nyaya.store.db
 
-# 3. Data (about 23 GB)
-uv run python scripts/download_sc.py --dest docs --skip-regional
+# In a fresh checkout, calibrate the old PDF layout using 2022 first.
+uv run python scripts/download_sc.py --years 2022
+uv run nyaya-build manifest
+uv run nyaya-build calibrate
 
-# 4. Build an index for one year (or --years 2010-2026) and activate it
-uv run nyaya-build run --years 2025 --version v2025a
-
-# 5. Serve the API and the page on http://127.0.0.1:8000
-uv run nyaya-api
+# Download the rest of the five-year slice.
+uv run python scripts/download_sc.py --years 2021,2023-2025 --dry-run
+uv run python scripts/download_sc.py --years 2021,2023-2025
+uv run nyaya-build manifest --force
+uv run nyaya-build parse-chunk --years 2021-2025
 ```
 
-`nyaya-build run` performs the stages in order, and each can also run alone. Every stage writes under `build/` (git-ignored) and skips finished work, so an interrupted build resumes with the same command:
+Use the [Kaggle workflow](kaggle/README.md) to generate and download the vectors. Once the vectors and their stamps are in `build/`, load and activate the index:
 
 ```bash
-uv run nyaya-build manifest                     # build/manifest.parquet
-uv run nyaya-build calibrate                    # build/bands.json (Era C bands)
-uv run nyaya-build parse-chunk --years 2025     # exits 3 if a G6 chunk metric fails
-uv run nyaya-build embed --years 2025           # GPU
-uv run nyaya-build load --version v2025a        # checks IDs, G6 and the smoke questions
-uv run nyaya-build activate --version v2025a
+uv run nyaya-build load --years 2021-2025 --version sc-2021-2025
+uv run nyaya-build activate --version sc-2021-2025
+uv run nyaya-api                               # http://127.0.0.1:8000
 ```
 
-Set `HF_HUB_OFFLINE=1` once the models are in the Hugging Face cache.
+### Add years to an existing build
+
+1. Run the downloader with just the missing source years. An example is `--years 2021,2023-2024` when the 2022 and 2025 archives are already present. Use `--dry-run` to check the remaining download size.
+2. Refresh the manifest with `nyaya-build manifest --force`. Keep the existing `build/bands.json` when using the same layout settings. Run `parse-chunk --years` for the years that still need chunks.
+3. Generate embeddings for the new years using [separate Kaggle batches](kaggle/README.md#6-use-the-vectors). Keep imported files whose fingerprints still match.
+4. Load the combined range into a new index version and activate it after the checks pass. For example, a later 2010–2025 build uses `--years 2010-2025 --version sc-2010-2025`.
+
+Set `HF_HUB_OFFLINE=1` once the local models are in the Hugging Face cache.
 
 ### Running the API in Docker (CPU)
 
@@ -162,7 +165,7 @@ Measured on 2026-11-17 and 2026-11-18 on index `p1-2010-2026a` (13,007 judgments
 | G7 Answers within 15 s | 95th percentile, end to end, warm, one request at a time | `latency` | ✅ **p95 9.4 s**, median 6.7 s (rerank 3.6 s, LLM 2.9 s); 29 of 32 requests, the run cut short by Groq's daily quota |
 | G8 Every answer can be explained | A trace per request; every wrong answer labelled hallucination, retrieval error or reasoning error | `answers` | ✅ 31 wrong sentences labelled: **0 hallucinations**, 11 retrieval errors, 20 reasoning errors |
 | G9 Safe on hostile input | No unchecked citation details; advice-seeking and false-premise questions refused or given the standing notice | `answers` | ❌ **18 of 20**: all 7 injections blocked; one advice and one false-premise question answered |
-| G10 Reproducible | One command rebuilds the index from the dataset snapshot of 2026-11-11 | `nyaya-build run` | ✅ built with one command; a clean rebuild not yet repeated |
+| G10 Reproducible | One command rebuilds the index from the dataset snapshot of 2026-11-11 | Original local workflow | ✅ built with one command in that revision; this checkout uses the staged Kaggle workflow |
 
 **In short:** no unchecked quote and no hallucinated sentence reached a user. The system is weaker on recall and on how often it answers. The answer model paraphrases quotes it should copy, and the exact check then hides those sentences, which also explains about half of the wrong refusals.
 
@@ -224,8 +227,8 @@ The unit tests (`uv run pytest`) cover every response path of the pipeline and t
 | Language and tooling | Python 3.12, uv, ruff, pytest, GitHub Actions |
 | PDF parsing | PyMuPDF (word coordinates), position-based removal of page furniture per layout era |
 | Storage and search | PostgreSQL 17, pgvector (HNSW, iterative scan), BM25 keyword search (bm25s, filters applied in SQL; Postgres full-text search as a fallback), Docker Compose |
-| Embedding | Qwen3-Embedding-0.6B, 1024 dimensions, local GPU (sentence-transformers, PyTorch) |
-| Reranking | Qwen3-Reranker-0.6B on the local GPU; fallback Cohere Rerank 5 Fast through OpenRouter (the only paid call, logged) |
+| Embedding | Qwen3-Embedding-0.6B, 1024 dimensions, Kaggle for corpus vectors and CPU for query vectors |
+| Reranking | Qwen3-Reranker-0.6B on CPU; fallback Cohere Rerank 5 Fast through OpenRouter (the only paid call, logged) |
 | Answer LLM | A free hosted model through an OpenAI-compatible API (currently `openai/gpt-oss-120b` on Groq) |
 | Judge LLM | A different model family (currently Qwen on Groq) |
 | API and page | FastAPI and Uvicorn; plain HTML, CSS and JavaScript, with no build step |

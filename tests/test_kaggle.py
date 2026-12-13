@@ -112,12 +112,18 @@ def test_padding_side_matches_nyaya():
         assert ec.padding_side(m) == enc.padding_side(m)
 
 
-def test_text_hash_and_token_batches_match_nyaya():
+def test_text_hash_matches_nyaya_and_batches_respect_limits():
     rng = random.Random(3)
     for _ in range(50):
         lengths = [rng.randint(1, 3000) for _ in range(rng.randint(0, 60))]
         budget, cap = rng.choice([(4096, 4), (16 * 1024, 16), (32 * 1024, 32)])
-        assert ec.token_batches(lengths, budget, cap) == b.token_batches(lengths, budget, cap)
+        batches = ec.token_batches(lengths, budget, cap)
+        assert sorted(i for batch in batches for i in batch) == list(range(len(lengths)))
+        assert all(
+            len(batch) <= cap
+            and (len(batch) == 1 or len(batch) * max(lengths[i] for i in batch) <= budget)
+            for batch in batches
+        )
     for t in ("", "a", "₹ – ‘x’", "x" * 5000):
         assert ec.text_hash(t) == b.text_hash(t)
 
@@ -206,19 +212,25 @@ class _ShiftedST(FakeST):
         return FakeST.encode(self, [t + " shifted" for t in texts], **kwargs)
 
 
-def test_kaggle_output_counts_as_done_for_nyaya_build_embed(tmp_path, settings):
-    """Copied into a build directory, the year is skipped by `nyaya-build embed`."""
-    e = settings.embed
-    out, _, _ = run_kernel(tmp_path, e.model, e.revision)
+def test_kaggle_import_checks_passages_model_and_id_order(tmp_path, settings):
+    model = settings.embed
+    out, _, _ = run_kernel(tmp_path, model.model, model.revision)
     paths = b.BuildPaths(out)
     write_chunks(paths.chunks(2025))
 
-    class Never:
-        def embed_documents(self, texts, batch_size=16):
-            raise AssertionError("should not embed")
+    assert b.imported_embedding_errors(settings, paths, [2025]) == []
+    missing = b.imported_embedding_errors(settings, paths, [2024])
+    assert len(missing) == 1 and "2024" in missing[0]
 
-    (rep,) = b.embed(settings, [2025], paths=paths, embedder=Never(), count_tokens=len)
-    assert rep.skipped
+    other = settings.model_copy(update={"embed": model.model_copy(update={"revision": "other"})})
+    assert any("model" in e for e in b.imported_embedding_errors(other, paths, [2025]))
+
+    ids_file = paths.vector_ids(2025)
+    ids_file.write_text(
+        "\n".join(reversed(ids_file.read_text(encoding="utf-8").splitlines())) + "\n",
+        encoding="utf-8",
+    )
+    assert any("chunk order" in e for e in b.imported_embedding_errors(settings, paths, [2025]))
 
 
 def test_bge_m3_run_pads_right(tmp_path, settings):

@@ -180,7 +180,6 @@ class Rerank(_Section):
 
 class Encoders(_Section):
     rerank_batch_size: int = Field(ge=1)
-    embed_batch_size: int = Field(ge=1)
     max_tokens: int = Field(ge=1)
 
 
@@ -365,6 +364,8 @@ class Secrets(BaseSettings):
     kaggle_key: SecretStr | None = None
     kaggle_api_token: SecretStr | None = None
     hf_home: str | None = None
+    # Query and reference encoders run on the CPU unless explicitly overridden.
+    nyaya_device: Literal["cuda", "cpu"] = "cpu"
 
 
 class Settings(_Section):

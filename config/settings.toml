@@ -170,10 +170,9 @@ fallback_model = "cohere/rerank-5-fast"
 # if the hosted call fails. Tune its threshold first: nyaya-eval tune-threshold.
 primary = "qwen"
 
-# Local encoder run-time settings (RTX 2060, 6 GB).
+# Query and reranking encoder settings.
 [encoders]
-rerank_batch_size = 4     # pairs per reranker forward pass; keeps long chunks inside 6 GB VRAM
-embed_batch_size = 16     # chunks per embedder forward pass during nyaya-build embed
+rerank_batch_size = 4     # pairs per reranker forward pass
 max_tokens = 8000         # G6 over_model_limit: embedded text longer than this fails the gate
 
 [retrieval]

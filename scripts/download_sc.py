@@ -4,7 +4,11 @@ Downloads metadata first (small), then English tars, then regional tars.
 Resumable: files whose local size matches the S3 size are skipped; partial
 downloads are written to *.part and restarted.
 
-Usage: python scripts/download_sc.py [--dest docs] [--workers 4] [--skip-regional]
+Use --years for just the Parquet metadata and English PDF archives for the
+selected source years. --dry-run lists the remaining files and bytes.
+
+Usage: python scripts/download_sc.py [--years 2021-2025] [--dry-run]
+                                    [--dest docs] [--workers 4] [--skip-regional]
 """
 import argparse
 import concurrent.futures as cf
@@ -41,9 +45,13 @@ def list_objects(prefix):
             return
 
 
+def has_download(path, size):
+    return os.path.isfile(path) and os.path.getsize(path) == size
+
+
 def fetch(key, size, dest, retries=5):
     path = os.path.join(dest, *key.split("/"))
-    if os.path.exists(path) and os.path.getsize(path) == size:
+    if has_download(path, size):
         return key, "skip"
     os.makedirs(os.path.dirname(path), exist_ok=True)
     part = path + ".part"
@@ -62,26 +70,61 @@ def fetch(key, size, dest, retries=5):
     return key, "FAILED"
 
 
+def year_objects(years):
+    """Locate only the files consumed by the manifest and PDF parser."""
+    for year in years:
+        for key in (
+            f"metadata/parquet/year={year}/metadata.parquet",
+            f"data/tar/year={year}/english/english.tar",
+        ):
+            size = next((size for name, size in list_objects(key) if name == key), None)
+            if size is None:
+                raise RuntimeError(f"Source archive is missing: {key}")
+            yield key, size
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dest", default="docs")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--skip-regional", action="store_true")
+    ap.add_argument("--years", help="source years, e.g. 2021,2023-2024 (English PDFs and Parquet)")
+    ap.add_argument("--dry-run", action="store_true", help="list remaining downloads without fetching")
     a = ap.parse_args()
 
-    groups = [("metadata/parquet/", None), ("metadata/json/", None), ("metadata/tar/", None),
-              ("data/tar/", "/english/")]
-    if not a.skip_regional:
-        groups.append(("data/tar/", "/regional/"))
+    if a.years is not None:
+        from nyaya.build import parse_years
+
+        try:
+            years = parse_years(a.years)
+        except (ValueError, argparse.ArgumentTypeError) as exc:
+            ap.error(f"--years: {exc}")
+        downloads = [("selected years", list(year_objects(years)))]
+    else:
+        groups = [("metadata/parquet/", None), ("metadata/json/", None), ("metadata/tar/", None),
+                  ("data/tar/", "/english/")]
+        if not a.skip_regional:
+            groups.append(("data/tar/", "/regional/"))
+        downloads = (
+            (f"{prefix} {language or ''}".rstrip(),
+             [(key, size) for key, size in list_objects(prefix) if language is None or language in key])
+            for prefix, language in groups
+        )
 
     failed = []
-    for prefix, must_contain in groups:
-        objs = [(k, s) for k, s in list_objects(prefix) if must_contain is None or must_contain in k]
-        total = sum(s for _, s in objs)
-        print(f"== {prefix} {must_contain or ''}: {len(objs)} files, {total / 1e9:.2f} GB", flush=True)
+    for label, objects in downloads:
+        pending = [(key, size) for key, size in objects
+                   if not has_download(os.path.join(a.dest, *key.split("/")), size)]
+        total = sum(size for _, size in pending)
+        print(f"== {label}: {len(pending)} downloads, {total / 1e9:.2f} GB, "
+              f"{len(objects) - len(pending)} already present", flush=True)
+        if a.dry_run:
+            for key, size in pending:
+                print(f"{size:>12,} bytes  {key}")
+            continue
         done_bytes = 0
         with cf.ThreadPoolExecutor(a.workers) as ex:
-            futs = {ex.submit(fetch, k, s, a.dest): s for k, s in objs}
+            futs = {ex.submit(fetch, key, size, a.dest): size for key, size in pending}
             for fut in cf.as_completed(futs):
                 key, status = fut.result()
                 done_bytes += futs[fut]
@@ -89,7 +132,8 @@ def main():
                     failed.append(key)
                 if status != "skip":
                     print(f"{status:6} {done_bytes / 1e9:7.2f}/{total / 1e9:.2f} GB  {key}", flush=True)
-    print("FAILED:", failed if failed else "none", flush=True)
+    if not a.dry_run:
+        print("FAILED:", failed if failed else "none", flush=True)
     sys.exit(1 if failed else 0)
 
 

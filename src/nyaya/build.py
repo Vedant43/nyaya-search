@@ -1,20 +1,20 @@
 """`nyaya-build`: the offline build (design file 26, Ground rules "Build entry points").
 
-Subcommands, run in this order (`run` does them all, skipping finished work):
+Prepare passages locally, generate corpus vectors with the Kaggle workflow,
+then load and activate an index:
 
     nyaya-build manifest                       build/manifest.parquet
     nyaya-build calibrate                      build/bands.json (Era C bands)
     nyaya-build parse-chunk --years 2025       parse, zone, chunk, link per decision year
-    nyaya-build embed --years 2025             build/vectors/<year>.npy (+ .ids.txt), GPU
+    See kaggle/README.md                       build/vectors/<year>.npy (+ .ids.txt)
     nyaya-build load --version <name>          a new `building` index version, checked
                                                (also builds build/bm25/<name>)
     nyaya-build bm25 --version <name>          (re)build that BM25 keyword index alone
-    nyaya-build activate --version <name>      runs the probe check first (GPU);
+    nyaya-build activate --version <name>      runs the probe check first;
                                                --skip-probes to skip it
     nyaya-build cited-backfill --version <name>
                                                refill `cited_cases` of a loaded version
                                                from judgments.clean_text (CPU only)
-    nyaya-build run --years 2025 --version <name>
 
 `--years` takes `2025`, `2010-2026` or `2024,2025`. Years are decision years.
 
@@ -37,10 +37,9 @@ Build files (the layout `store/loader.py` reads):
 
 Per-year working files live in `logs/` (skipped, errors, doc metrics, link
 summary, unmapped Act counts) and `state/` (stamps). A year is skipped when
-its stamp exists and records the same clean_text, chunker and config versions
-(for parse-chunk) or the same embed model, revision and chunk IDs (for embed);
-`--force` redoes it. A year's files are written only after the whole year
-succeeds, so an interrupted run resumes at the first unfinished year.
+its parse stamp records the same clean_text, chunker and config versions.
+`--force` redoes it. The loader checks that each imported embedding stamp
+matches the prepared chunks and configured model.
 
 Exit codes: 0 success; 2 calibration or usage error; 3 a G6 metric failed;
 4 errors above `build.max_error_share`; 5 a post-load check failed;
@@ -137,9 +136,6 @@ class BuildPaths:
 
     def vector_ids(self, year: int) -> Path:
         return self.year_file("vectors", year, ".ids.txt")
-
-    def vector_hashes(self, year: int) -> Path:
-        return self.year_file("vectors", year, ".sha1.txt")
 
     def log(self, name: str, year: int) -> Path:
         return self.root / "logs" / f"{name}_{year}"
@@ -666,7 +662,7 @@ def g6_failures(settings: Settings, paths: BuildPaths) -> list[str]:
     return failed
 
 
-# --- embed ---------------------------------------------------------------------------
+# --- imported embeddings ------------------------------------------------------------
 
 
 def read_chunk_texts(path: Path) -> tuple[list[str], list[str]]:
@@ -684,28 +680,8 @@ def read_chunk_texts(path: Path) -> tuple[list[str], list[str]]:
     return ids, texts
 
 
-def token_batches(lengths: Sequence[int], budget: int, max_batch: int) -> list[list[int]]:
-    """Indexes grouped longest first, so that batch size x longest length <= budget.
-
-    Sorting by length keeps padding small; the budget keeps peak memory flat
-    whatever the chunk lengths. A single over-budget text gets its own batch.
-    """
-    order = sorted(range(len(lengths)), key=lambda i: -lengths[i])
-    batches: list[list[int]] = []
-    cur: list[int] = []
-    for i in order:
-        longest = lengths[cur[0]] if cur else lengths[i]
-        if cur and (len(cur) + 1 > max_batch or (len(cur) + 1) * longest > budget):
-            batches.append(cur)
-            cur = []
-        cur.append(i)
-    if cur:
-        batches.append(cur)
-    return batches
-
-
 def text_hash(text: str) -> str:
-    """Identity of an embedded text: equal hashes mean an equal vector can be reused."""
+    """Hash the exact input text written to the Kaggle embedding stamp."""
     import hashlib
 
     return hashlib.sha1(text.encode("utf-8")).hexdigest()
@@ -724,147 +700,37 @@ def embed_stamp(settings: Settings, ids: Sequence[str], hashes: Sequence[str]) -
     }
 
 
-def reusable_vectors(
-    paths: BuildPaths, year: int, stamp: dict[str, Any], dim: int
-) -> dict[str, np.ndarray]:
-    """{text hash: vector} from the year's previous vectors, if made by the same model."""
-    old = _read_json(paths.stamp("embed", year)) or {}
-    hfile = paths.vector_hashes(year)
-    if not (hfile.exists() and paths.vectors(year).exists()):
-        return {}
-    if any(old.get(k) != stamp[k] for k in ("model", "revision", "dim")):
-        return {}
-    hashes = hfile.read_text(encoding="utf-8").split()
-    vecs = np.load(paths.vectors(year))
-    if vecs.shape != (len(hashes), dim):
-        return {}
-    return dict(zip(hashes, vecs, strict=True))
-
-
-@dataclass
-class EmbedReport:
-    year: int
-    chunks: int
-    seconds: float
-    per_second: float
-    peak_vram_gb: float | None
-    skipped: bool = False
-
-
-def embed(
-    settings: Settings,
-    years: Sequence[int],
-    *,
-    paths: BuildPaths | None = None,
-    force: bool = False,
-    embedder: Any = None,
-    count_tokens: Callable[[str], int] | None = None,
-) -> list[EmbedReport]:
-    """Embed each year's chunks (documents, no prefix) into vectors/<year>.npy."""
-    paths = paths or BuildPaths.from_settings(settings)
-    reports: list[EmbedReport] = []
-    batch = settings.encoders.embed_batch_size
-    budget = batch * 1024  # tokens per forward pass: 16 chunks of ~1k tokens
+def imported_embedding_errors(
+    settings: Settings, paths: BuildPaths, years: Sequence[int]
+) -> list[str]:
+    """Check that the Kaggle files were generated for these chunks in this order."""
+    errors: list[str] = []
     for year in years:
-        cfile = paths.chunks(year)
-        if not cfile.exists():
-            log.info("embed %d: no chunks file, skipped", year)
+        chunks = paths.chunks(year)
+        if not chunks.is_file():
+            errors.append(f"{year}: prepare {chunks.name} with nyaya-build parse-chunk")
             continue
-        ids, texts = read_chunk_texts(cfile)
-        hashes = [text_hash(t) for t in texts]
-        stamp = embed_stamp(settings, ids, hashes)
-        old = _read_json(paths.stamp("embed", year))
-        if (
-            not force
-            and old == stamp
-            and paths.vectors(year).exists()
-            and paths.vector_ids(year).exists()
-        ):
-            log.info("embed %d: done already (%d chunks), skipped", year, len(ids))
-            reports.append(EmbedReport(year, len(ids), 0.0, 0.0, None, skipped=True))
+        stamp = paths.stamp("embed", year)
+        ids_file = paths.vector_ids(year)
+        missing = [p.name for p in (paths.vectors(year), ids_file, stamp) if not p.is_file()]
+        if missing:
+            errors.append(f"{year}: import Kaggle output ({', '.join(missing)} missing)")
             continue
-        if embedder is None:
-            from nyaya.models.encoders import Embedder
-
-            embedder = Embedder(settings)
-        if count_tokens is None:
-            tok = getattr(getattr(embedder, "model", None), "tokenizer", None)
-            if tok is not None:
-
-                def count_tokens(s: str, _tok: Any = tok) -> int:
-                    return len(_tok(s, add_special_tokens=True)["input_ids"])
-
-            else:
-
-                def count_tokens(s: str) -> int:
-                    return len(s) // 4 + 1
-
-        cuda = _cuda()
-        if cuda is not None:
-            cuda.reset_peak_memory_stats()
-        out = np.zeros((len(texts), settings.embed.dim), dtype=np.float32)
-        cache = {} if force else reusable_vectors(paths, year, stamp, settings.embed.dim)
-        todo = []
-        for i, h in enumerate(hashes):
-            if h in cache:
-                out[i] = cache[h]
-            else:
-                todo.append(i)
-        if cache:
-            log.info("embed %d: %d of %d vectors reused", year, len(texts) - len(todo), len(texts))
-        lengths = [count_tokens(texts[i]) for i in todo]
-        t0 = time.perf_counter()
-        done = 0
-        batches = [[todo[k] for k in bt] for bt in token_batches(lengths, budget, batch)]
-        for n, idx in enumerate(batches, 1):
-            vecs = embedder.embed_documents([texts[i] for i in idx], batch_size=len(idx))
-            out[idx] = vecs
-            done += len(idx)
-            if n % 50 == 0 or n == len(batches):
-                el = time.perf_counter() - t0
-                peak = cuda.max_memory_allocated() / 2**30 if cuda is not None else None
-                log.info(
-                    "embed %d: %d/%d chunks, %.0f s, %.1f chunks/s, peak VRAM %s",
-                    year,
-                    done,
-                    len(todo),
-                    el,
-                    done / el if el else 0.0,
-                    f"{peak:.2f} GB" if peak is not None else "n/a",
-                )
-        seconds = time.perf_counter() - t0
-        buf = _npy_bytes(out)
-        _atomic_write_bytes(paths.vectors(year), buf)
-        _atomic_write_text(paths.vector_ids(year), "".join(i + "\n" for i in ids))
-        _atomic_write_text(paths.vector_hashes(year), "".join(h + "\n" for h in hashes))
-        _write_json(paths.stamp("embed", year), stamp)
-        peak = cuda.max_memory_allocated() / 2**30 if cuda is not None else None
-        rep = EmbedReport(
-            year,
-            len(todo),
-            round(seconds, 1),
-            round(len(todo) / seconds, 2) if seconds else 0.0,
-            round(peak, 2) if peak is not None else None,
-        )
-        log.info("embed %d: %s", year, rep)
-        reports.append(rep)
-    return reports
-
-
-def _npy_bytes(a: np.ndarray) -> bytes:
-    import io
-
-    b = io.BytesIO()
-    np.save(b, a)
-    return b.getvalue()
-
-
-def _cuda() -> Any:
-    try:
-        import torch
-    except ImportError:  # pragma: no cover
-        return None
-    return torch.cuda if torch.cuda.is_available() else None
+        ids, texts = read_chunk_texts(chunks)
+        if not ids:
+            errors.append(f"{year}: {chunks.name} contains no chunks")
+            continue
+        expected = embed_stamp(settings, ids, [text_hash(text) for text in texts])
+        try:
+            actual = _read_json(stamp)
+        except json.JSONDecodeError:
+            errors.append(f"{year}: {stamp.name} is invalid JSON; download the Kaggle output again")
+            continue
+        if actual != expected:
+            errors.append(f"{year}: Kaggle embedding stamp does not match the chunks or model")
+        if ids_file.read_text(encoding="utf-8").splitlines() != ids:
+            errors.append(f"{year}: Kaggle vector IDs do not match the chunk order")
+    return errors
 
 
 # --- load and activate ------------------------------------------------------------------
@@ -876,20 +742,22 @@ def load_version(
     *,
     paths: BuildPaths | None = None,
     years: Sequence[int] | None = None,
-) -> Any:  # pragma: no cover - needs Postgres and the GPU
-    """Load the built years (all, or `years`) as `version`, with the post-load checks."""
+) -> Any:  # pragma: no cover - needs Postgres and models
+    """Load imported vectors as `version` and run the post-load checks."""
     from nyaya.models.encoders import Embedder, RerankerChain
     from nyaya.store.db import connect
     from nyaya.store.loader import load
 
     paths = paths or BuildPaths.from_settings(settings)
     years = list(years) if years else paths.built_years()
-    missing = [y for y in years if not paths.vectors(y).exists()]
-    if missing:
-        raise SystemExit(f"years without vectors (run nyaya-build embed): {missing}")
+    if not years:
+        raise SystemExit("No prepared years found. Run nyaya-build parse-chunk first.")
+    errors = imported_embedding_errors(settings, paths, years)
+    if errors:
+        raise SystemExit("Cannot load imported vectors:\n" + "\n".join(errors))
     write_summaries(settings, paths, years)
     t0 = time.perf_counter()
-    embedder = Embedder(settings)
+    embedder = Embedder(settings, device=settings.secrets.nyaya_device)
     reranker = RerankerChain.from_settings(settings)
     with connect(settings, autocommit=True) as conn:
         report = load(
@@ -909,7 +777,7 @@ def load_version(
 
 
 def probe_check(settings: Settings, version: str) -> list[str]:  # pragma: no cover
-    """`nyaya-eval probe` on `version` (GPU, read only); the failed bounds."""
+    """Run the activation probes on `version` and return the failed bounds."""
     from nyaya.eval.probe import probe_version
     from nyaya.store.db import connect
 
@@ -986,14 +854,6 @@ def cited_backfill(settings: Settings, version: str) -> dict[str, int]:  # pragm
     return out
 
 
-def version_status(settings: Settings, version: str) -> str | None:  # pragma: no cover
-    from nyaya.store.db import connect
-
-    with connect(settings, autocommit=True) as conn:
-        row = conn.execute("SELECT status FROM index_versions WHERE id = %s", (version,)).fetchone()
-    return row[0] if row else None
-
-
 # --- CLI -----------------------------------------------------------------------------
 
 
@@ -1006,18 +866,13 @@ def build_parser() -> argparse.ArgumentParser:
     c = sub.add_parser("calibrate", help="build/bands.json (Era C margin and furniture bands)")
     c.add_argument("--force", action="store_true")
 
-    for name, help_ in (
-        ("parse-chunk", "parse, zone, chunk and link the judgments of --years"),
-        ("embed", "embed the chunks of --years on the GPU"),
-    ):
-        s = sub.add_parser(name, help=help_)
-        s.add_argument("--years", type=parse_years, required=True)
-        s.add_argument("--force", action="store_true")
-        if name == "parse-chunk":
-            s.add_argument("--workers", type=int, default=1)
-            s.add_argument("--limit", type=int, default=None, help="first N judgments per year")
+    parse = sub.add_parser("parse-chunk", help="prepare passages for their Kaggle embedding jobs")
+    parse.add_argument("--years", type=parse_years, required=True)
+    parse.add_argument("--force", action="store_true")
+    parse.add_argument("--workers", type=int, default=1)
+    parse.add_argument("--limit", type=int, default=None, help="first N judgments per year")
 
-    ld = sub.add_parser("load", help="load the built years as a new index version")
+    ld = sub.add_parser("load", help="load prepared passages and their imported Kaggle vectors")
     ld.add_argument("--version", required=True)
     ld.add_argument("--years", type=parse_years, default=None, help="default: every built year")
     a = sub.add_parser("activate", help="make a ready index version active")
@@ -1032,12 +887,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     cb.add_argument("--version", required=True)
 
-    r = sub.add_parser("run", help="every stage for --years, skipping finished work")
-    r.add_argument("--years", type=parse_years, required=True)
-    r.add_argument("--version", required=True)
-    r.add_argument("--workers", type=int, default=1)
-    r.add_argument("--no-activate", action="store_true")
-    r.add_argument("--skip-probes", action="store_true", help="activate without the probe check")
     return p
 
 
@@ -1077,8 +926,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         run_calibrate(settings, paths, args.force)
     elif cmd == "parse-chunk":
         parse_chunk(settings, args.years, force=args.force, workers=args.workers, limit=args.limit)
-    elif cmd == "embed":
-        embed(settings, args.years, force=args.force)
     elif cmd == "load":
         load_version(settings, args.version, years=args.years)
     elif cmd == "activate":
@@ -1087,18 +934,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         bm25_version(settings, args.version, args.force)
     elif cmd == "cited-backfill":
         cited_backfill(settings, args.version)
-    elif cmd == "run":
-        run_manifest(settings, paths, False)
-        settings = run_calibrate(settings, paths, False)
-        parse_chunk(settings, args.years, workers=args.workers)
-        embed(settings, args.years)
-        status = version_status(settings, args.version)
-        if status is None:
-            load_version(settings, args.version)
-        else:
-            log.info("load: version %s exists (%s), skipped", args.version, status)
-        if not args.no_activate and version_status(settings, args.version) == "ready":
-            activate_version(settings, args.version, skip_probes=args.skip_probes)
     return 0
 
 

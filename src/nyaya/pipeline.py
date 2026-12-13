@@ -865,7 +865,7 @@ def error_response(
 
 
 class _QueryEncoder:
-    """`encode_query` over models.encoders.Embedder, one GPU call at a time."""
+    """`encode_query` over models.encoders.Embedder, one model call at a time."""
 
     def __init__(self, embedder: Any, lock: threading.Lock) -> None:
         self._embedder = embedder
@@ -985,7 +985,7 @@ class PerThreadEngine:
         return getattr(self._engine(), name)
 
 
-def build_deps(settings: Settings) -> Deps:  # pragma: no cover - needs the GPU and Postgres
+def build_deps(settings: Settings) -> Deps:  # pragma: no cover - needs models and Postgres
     """Load the models, the engine for the active index version, and the LLM client once."""
     from nyaya import trace
     from nyaya.answer.llm_client import LLMClient
@@ -1020,10 +1020,22 @@ def build_deps(settings: Settings) -> Deps:  # pragma: no cover - needs the GPU 
             bm25=bm25,
         )
 
-    model_lock = threading.Lock()
-    embedder = Embedder(settings)
-    startup_check(settings, embedder)
-    reranker, fallback, models_loaded = make_rerankers(settings, model_lock)
+    gpu = threading.Lock()
+    device = settings.secrets.nyaya_device
+    embedder = Embedder(settings, device=device)
+    startup_check(settings, embedder, require_cuda=device == "cuda")
+    models_loaded = True
+    try:
+        reranker: Any = _ScoreReranker(QwenReranker(settings, device=device), gpu)
+    except Exception as exc:
+        log.exception("local reranker failed to load; the fallback will be used")
+        reranker = _UnavailableReranker(settings.rerank.model, f"{type(exc).__name__}: {exc}")
+        models_loaded = False
+    try:
+        fallback: Any = _ScoreReranker(CohereFallbackReranker.from_settings(settings))
+    except Exception as exc:
+        log.warning("fallback reranker not configured: %s", exc)
+        fallback = None
     try:
         llm: Any = LLMClient.from_settings(settings)
     except LLMUnavailable as exc:

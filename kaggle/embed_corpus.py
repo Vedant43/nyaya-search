@@ -2,7 +2,7 @@
 
 Self-contained: it needs numpy, torch and sentence-transformers, not the
 `nyaya` package. It reads `chunks/<year>.jsonl` from an attached Kaggle
-dataset and writes, per model, the files `nyaya-build embed` writes:
+dataset and writes, per model, the files `nyaya-build load` imports:
 
     <out>/<model-dir>/vectors/<year>.npy          float32 (n, dim), chunks file order
     <out>/<model-dir>/vectors/<year>.ids.txt      the n chunk IDs, one per line
@@ -17,8 +17,7 @@ dataset and writes, per model, the files `nyaya-build embed` writes:
 
 Documents are embedded as `nyaya.models.encoders.document_text()` builds them
 (header, a blank line, the text; no prefix), normalised, fp16 on CUDA. The
-small helpers below are copies of the `nyaya` ones; tests/test_kaggle.py
-proves they match.
+tests in tests/test_kaggle.py verify the input and output formats.
 
 Run on Kaggle (`kaggle/push.py kernel` fills KERNEL_RUNS), or by hand:
 
@@ -188,7 +187,7 @@ def write_year(
     revision: str,
     dim: int,
 ) -> dict[str, Any]:
-    """The nyaya-build embed files of one year under the build directory `out`."""
+    """Write one year's import files under the output directory."""
     if vectors.shape != (len(ids), dim):
         raise ValueError(f"vectors have shape {vectors.shape}, expected ({len(ids)}, {dim})")
     hashes = [text_hash(t) for t in texts]
@@ -316,7 +315,7 @@ def ensure_packages(requirements: Sequence[str]) -> None:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="embed_corpus.py",
-        description="embed Nyaya Search chunk files on a GPU, in the nyaya-build embed format",
+        description="embed Nyaya Search chunk files on a GPU for nyaya-build load",
     )
     p.add_argument("--model", required=True, help="Hugging Face model name")
     p.add_argument("--revision", default="", help="Hugging Face commit (default: main)")

@@ -1,9 +1,8 @@
 # Embedding on a Kaggle GPU
 
-`kaggle/embed_corpus.py` embeds the chunk files of a build on a free Kaggle
-GPU and writes the files `nyaya-build embed` writes, so `nyaya-build load`
-reads them unchanged. Use it when a run is too large for the local GPU, or
-when the local GPU is busy (design file 28).
+`kaggle/embed_corpus.py` embeds the prepared chunks on a Kaggle GPU. The local
+`nyaya-build load` command checks the embedding stamp and row order before
+importing the vectors into PostgreSQL.
 
 For each model, the output folder `<model-dir>` (the model name with `/`
 replaced by `__`, e.g. `Qwen__Qwen3-Embedding-0.6B`) holds:
@@ -12,16 +11,15 @@ replaced by `__`, e.g. `Qwen__Qwen3-Embedding-0.6B`) holds:
 | --- | --- |
 | `vectors/<year>.npy` | float32 (n, dim), normalised, rows in chunks-file order |
 | `vectors/<year>.ids.txt` | the n chunk IDs, one per line |
-| `vectors/<year>.sha1.txt` | SHA-1 of each embedded text (lets `nyaya-build embed` reuse rows) |
+| `vectors/<year>.sha1.txt` | SHA-1 of each embedded text |
 | `state/embed_<year>.json` | the embed stamp: model, revision, dim, n, rows hash |
 | `vectors/reference/passages.json`, `vectors.npy` | 5 chunks and their vectors, for `startup_check` |
 | `embed_report.json` | GPU, package versions, seconds, chunks/s, peak VRAM |
 
-Documents are embedded exactly as locally: `header`, a blank line, then the
-text, with no prefix (`nyaya.models.encoders.document_text`), fp16, normalised.
-The script keeps its own copy of that function and of the batching helpers so
-that it runs without the `nyaya` package; `tests/test_kaggle.py` checks each
-copy against the original.
+Each input contains its header, a blank line, and the passage text
+(`nyaya.models.encoders.document_text`). The GPU embeddings use fp16 and are
+normalised. The script is self-contained and the tests verify the resulting
+files against the local loader.
 
 The models and revisions come from `config/settings.toml`: `[embed]` and
 `[embed.alternatives."BAAI/bge-m3"]`.
@@ -62,7 +60,7 @@ exists and the chunk count in it matches `wc -l build/chunks/<year>.jsonl`).
 ## 3. Push and run the kernel (private, T4 GPU)
 
 ```
-uv run python kaggle/push.py kernel --dataset <user>/nyaya-search-chunks-2025 --years 2025
+uv run python kaggle/push.py kernel --dataset <user>/nyaya-search-chunks-2025 --years 2025 --model Qwen/Qwen3-Embedding-0.6B
 ```
 
 This pushes `embed_corpus.py` as the private script kernel
@@ -111,13 +109,27 @@ kernel log. Read `embed_report.json` for time, chunks/s and VRAM.
 ## 6. Use the vectors
 
 **Load an index version.** Copy the model's files into the build directory
-the chunks came from, then load. The embed stamp matches, so
-`nyaya-build embed` treats the year as done; if `embed.model` in config is a
-different model, the stamp differs and the year is embedded again locally.
+the chunks came from, then load. If you run batches for different years, copy
+each batch's year-specific files without replacing the other years. The loader
+reports missing files and mismatches in the model or the chunk fingerprint.
 
 ```
 cp -r kaggle_out/Qwen__Qwen3-Embedding-0.6B/vectors kaggle_out/Qwen__Qwen3-Embedding-0.6B/state build/
 uv run nyaya-build load --version <name> --years 2025
+```
+
+For an existing index with saved 2025 vectors, upload and embed only the new
+years. For example, `--years 2021-2024` covers the missing part of a 2021–2025
+index. Use a distinct dataset and kernel `--slug` for each batch, and download
+each kernel to its own folder. From the downloaded model directory, copy the
+new years' files into the existing build:
+
+```bash
+batch=kaggle_out/sc-2021-2024/Qwen__Qwen3-Embedding-0.6B
+cp "$batch"/vectors/*.{npy,ids.txt,sha1.txt} build/vectors/
+cp "$batch"/state/embed_*.json build/state/
+uv run nyaya-build load --years 2021-2025 --version sc-2021-2025
+uv run nyaya-build activate --version sc-2021-2025
 ```
 
 To load the bge-m3 vectors, first set `[embed]` to the bge-m3 values from
@@ -126,7 +138,7 @@ embeds queries with it, and `startup_check` compares the reference vectors
 against it).
 
 **Compare models without loading** (`scripts/select_models.py`, in memory,
-local GPU for queries and the reranker):
+CPU for queries and the reranker by default):
 
 ```
 uv run python scripts/select_models.py --year 2025 \
