@@ -108,8 +108,8 @@ threshold or a status.
 `nyaya-build activate` (and `run`) runs the probe on the version before
 making it active. On failure the build exits 6, the version keeps its status
 and the active version is untouched. `--skip-probes` skips the check.
-Activation therefore loads the embedder and reranker on the GPU; while the
-API holds the GPU, an urgent rollback needs `--skip-probes`.
+Activation therefore loads the embedder and reranker; while the API is
+running, an urgent rollback can use `--skip-probes` to avoid a second copy.
 
 *   **Which threshold a new version gets:** `nyaya-build load` copies the
     active version's thresholds onto the new row (`inherited_thresholds` in

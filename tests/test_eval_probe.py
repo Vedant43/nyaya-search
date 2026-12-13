@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -284,3 +284,39 @@ def test_skip_probes_activates_without_the_check(gate):
     gate.failures = ["would fail"]
     assert build.main(["activate", "--version", "v2", "--skip-probes"]) == 0
     assert gate.calls == [("activate", "v2")]
+
+
+def test_activation_rejects_building_before_opening_models(monkeypatch):
+    from nyaya.eval import probe
+    from nyaya.store import db
+
+    def unexpected_probe(*_args):
+        pytest.fail("activation ran the probe against a building version")
+
+    conn = SimpleNamespace(execute=lambda *_: SimpleNamespace(fetchone=lambda: ("building",)))
+    monkeypatch.setattr(db, "connect", lambda *_args, **_kwargs: nullcontext(conn))
+    monkeypatch.setattr(probe, "probe_version", unexpected_probe)
+    with pytest.raises(SystemExit, match="building"):
+        build.probe_check(load_settings(env_file=None), "v2")
+
+
+def test_stored_threshold_reads_the_column_of_the_reranker():
+    from nyaya.eval import probe
+
+    class Conn:
+        def __init__(self):
+            self.sql = []
+
+        def execute(self, q, params):
+            self.sql.append(q)
+            return self
+
+        def fetchone(self):
+            return (0.2,)
+
+    conn = Conn()
+    assert probe.stored_threshold(conn, "v1") == 0.2
+    assert probe.stored_threshold(conn, "v1", "cohere") == 0.2
+    assert "threshold_qwen" in conn.sql[0] and "threshold_cohere" in conn.sql[1]
+    with pytest.raises(KeyError):
+        probe.stored_threshold(conn, "v1", "tpu")

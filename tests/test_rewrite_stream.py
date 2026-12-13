@@ -212,7 +212,7 @@ def test_a_retry_with_the_fallback_reranker_uses_the_fallback_threshold():
     class FailsOnRewrite(QuestionReranker):
         def score(self, question, documents):
             if "Article 21" in question:
-                raise RuntimeError("CUDA out of memory")
+                raise RuntimeError("out of memory")
             return super().score(question, documents)
 
     from test_pipeline import FakeReranker

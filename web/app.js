@@ -290,7 +290,7 @@ function searchBanner(data) {
   if (data.status === "no_match_with_filters") {
     return "No judgment matches the filters: " + describeFilters(data.filters_applied || {}) + ".";
   }
-  if (data.status === "error") return data.passages_note || "The passage search failed.";
+  if (data.status === "error") return data.passages_note || data.notices?.[0] || "The passage search failed.";
   return data.passages_note ? capitalise(data.passages_note) + "." : null;
 }
 
@@ -840,6 +840,14 @@ async function onSubmit(event) {
     if (s.data) {
       renderNotices(s.data.notices);
       renderSources(s.data);
+      if (s.data.status === "error") {
+        clear($("answer"));
+        $("answer").append(
+          title("The passage search failed"),
+          el("p", { className: "error", text: searchBanner(s.data) }),
+        );
+        return;
+      }
       if (s.data.searched_as) {
         // rewrite before refusal: the passages (and the answer) are for this question
         renderSearchedAs({ rewritten: true, legal_question: s.data.searched_as }, true);

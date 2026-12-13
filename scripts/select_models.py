@@ -158,12 +158,9 @@ def kaggle_vectors(settings, model_name: str, vdir: Path, year: int, ids, querie
 
     profile = embed_profile(settings, model_name)
     dv = kaggle_doc_vectors(vdir, year, ids, profile.dim)
-    device = settings.secrets.nyaya_device
-    embedder = Embedder(settings, model_name=model_name, device=device)
+    embedder = Embedder(settings, model_name=model_name)
     embed = settings.embed.model_copy(update={"dim": profile.dim})
-    check = startup_check(
-        settings.model_copy(update={"embed": embed}), embedder, vdir, require_cuda=device == "cuda"
-    )
+    check = startup_check(settings.model_copy(update={"embed": embed}), embedder, vdir)
     if not check["reference_checked"]:
         raise SystemExit(f"{vdir}: no vectors/reference files to check the local embedder with")
     print(f"{model_name}: Kaggle reference vectors match, min cosine {check['min_cosine']:.5f}")
@@ -249,7 +246,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     ids = list(engine.chunks)
     questions = [i.question for i in items]
-    rerank = rerank_fn(QwenReranker(settings, device=settings.secrets.nyaya_device))
+    rerank = rerank_fn(QwenReranker(settings))
 
     results: dict[str, dict[str, Any]] = {}
     for name in models:

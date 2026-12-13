@@ -255,7 +255,7 @@ def latency_chart(mode: str) -> None:
         t,
         "Latency: where an answer's time goes (G7 pass)",
         f"Median per stage · end-to-end median {P50} s, p95 {P95} s · one request at a time, "
-        "warm, RTX 2060",
+        "warm",
     )
     fig.subplots_adjust(left=0.02, right=0.98, top=0.76, bottom=0.12)
     save(fig, "latency", mode)

@@ -77,10 +77,9 @@ def make_encoders(settings: Settings, reranker: str = "qwen") -> tuple[Any, Any]
 
     if reranker not in ("qwen", "cohere"):
         raise ValueError(f"unknown reranker {reranker!r}")
-    device = settings.secrets.nyaya_device
-    embedder = encoders.Embedder(settings, device=device)
+    embedder = encoders.Embedder(settings)
     if reranker == "qwen":
-        rr: Any = encoders.QwenReranker(settings, device=device)
+        rr: Any = encoders.QwenReranker(settings)
     else:
         rr = encoders.CohereFallbackReranker.from_settings(settings)
     return embedder, rr

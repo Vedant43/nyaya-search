@@ -445,10 +445,7 @@ class RerankerChain:
         primary: Reranker | None = None
         error: str | None = None
         try:
-            primary = (
-                primary_factory
-                or (lambda: QwenReranker(settings, device=settings.secrets.nyaya_device))
-            )()
+            primary = (primary_factory or (hosted if hosted_first else local))()
         except Exception as exc:  # any load failure means the fallback is used
             error = f"{type(exc).__name__}: {exc}"
             log.warning("primary reranker not available; using the fallback: %s", error)

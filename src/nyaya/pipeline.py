@@ -1020,22 +1020,10 @@ def build_deps(settings: Settings) -> Deps:  # pragma: no cover - needs models a
             bm25=bm25,
         )
 
-    gpu = threading.Lock()
-    device = settings.secrets.nyaya_device
-    embedder = Embedder(settings, device=device)
-    startup_check(settings, embedder, require_cuda=device == "cuda")
-    models_loaded = True
-    try:
-        reranker: Any = _ScoreReranker(QwenReranker(settings, device=device), gpu)
-    except Exception as exc:
-        log.exception("local reranker failed to load; the fallback will be used")
-        reranker = _UnavailableReranker(settings.rerank.model, f"{type(exc).__name__}: {exc}")
-        models_loaded = False
-    try:
-        fallback: Any = _ScoreReranker(CohereFallbackReranker.from_settings(settings))
-    except Exception as exc:
-        log.warning("fallback reranker not configured: %s", exc)
-        fallback = None
+    model_lock = threading.Lock()
+    embedder = Embedder(settings)
+    startup_check(settings, embedder)
+    reranker, fallback, models_loaded = make_rerankers(settings, model_lock)
     try:
         llm: Any = LLMClient.from_settings(settings)
     except LLMUnavailable as exc:

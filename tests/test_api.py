@@ -6,6 +6,7 @@ status path is reachable without a database or a model.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import shutil
 import subprocess
@@ -428,6 +429,37 @@ def test_search_returns_ranked_passages(client: TestClient, backend: FakeBackend
     assert backend.traces == []
 
 
+@pytest.mark.parametrize(
+    ("path", "outcome", "stage"),
+    [
+        ("/search", "passages", "rerank=30.0"),
+        ("/ask", "answered", "llm=900.0"),
+        ("/rewrite", "rewritten", "total=1.0"),
+    ],
+)
+def test_timing_log(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    outcome: str,
+    stage: str,
+) -> None:
+    async def run_inline(call):
+        return call()
+
+    monkeypatch.setattr(asyncio, "to_thread", run_inline)
+    caplog.set_level("INFO", logger="nyaya.api.app")
+    app = create_app(FakeBackend())
+    endpoint = next(route.endpoint for route in app.routes if route.path == path)
+    request_type = RewriteRequest if path == "/rewrite" else AskRequest
+    asyncio.run(endpoint(request_type(question="civil fir")))
+    (message,) = [record.message for record in caplog.records if record.name == "nyaya.api.app"]
+    assert f"timing {path} call=" in message
+    assert f"outcome={outcome} wall_ms=" in message
+    assert "queue_ms=" in message and stage in message
+    assert "civil fir" not in message
+
+
 def test_search_passes_filters(client: TestClient, backend: FakeBackend) -> None:
     filters = {"year_from": 2018, "year_to": 2026, "act": "Code of Criminal Procedure"}
     data = search(client, "filtered", filters=filters)
@@ -748,6 +780,15 @@ def test_page_searches_before_it_asks() -> None:
     assert 0 <= body.index('post("/search"') < body.index('post("/ask"')
     # citation chips find their passage card by chunk_id
     assert "focusSource(c.chunk_id, c.quote)" in js
+
+
+def test_page_stops_after_search_error() -> None:
+    js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
+    start = js.index("async function onSubmit")
+    body = js[start : js.index("\n}\n", start)]
+    failure = body.index('if (s.data.status === "error")')
+    assert body.index('post("/search"') < failure < body.index("return;", failure)
+    assert body.index("return;", failure) < body.index('post("/ask"')
 
 
 # --- POST /ask/stream (stream, then replace) and the flags on /health ------------------

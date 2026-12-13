@@ -31,6 +31,7 @@ import logging
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Sequence
+from functools import partial
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -204,11 +205,48 @@ def create_app(
 
     app = FastAPI(title="Nyaya Search", docs_url=None, redoc_url=None)
 
+    async def timed_call[Response: (AskResponse, SearchResponse, RewriteResponse)](
+        path: str, call: Callable[[], Response]
+    ) -> Response:
+        started = time.perf_counter()
+        call_id = uuid.uuid4().hex[:8]
+
+        def run() -> Response:
+            worker_started = time.perf_counter()
+            response = call()
+            worker_finished = time.perf_counter()
+            if isinstance(response, RewriteResponse):
+                outcome = "rewritten" if response.rewritten else "kept_original"
+            else:
+                outcome = response.status.value
+            stages = " ".join(f"{name}={ms:.1f}" for name, ms in response.timings_ms.items())
+            log.info(
+                "timing %s call=%s outcome=%s wall_ms=%.1f queue_ms=%.1f pipeline_ms=[%s]",
+                path,
+                call_id,
+                outcome,
+                (worker_finished - started) * 1000,
+                (worker_started - started) * 1000,
+                stages,
+            )
+            return response
+
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(run), timeout_s)
+        except TimeoutError:
+            log.warning(
+                "timing %s call=%s stopped waiting after %.1f ms",
+                path,
+                call_id,
+                (time.perf_counter() - started) * 1000,
+            )
+            raise
+
     @app.post("/ask", response_model=AskResponse, response_model_exclude_none=False)
     async def ask(request: AskRequest) -> AskResponse:
         started = time.perf_counter()
         try:
-            return await asyncio.wait_for(asyncio.to_thread(backend.ask, request), timeout_s)
+            return await timed_call("/ask", partial(backend.ask, request))
         except TimeoutError:
             notice = ERROR_NOTICE_TIMEOUT.format(s=f"{timeout_s:g}")
             error = f"timeout after {timeout_s:g} s"
@@ -253,8 +291,8 @@ def create_app(
         def line(event: dict[str, Any]) -> str:
             return json.dumps(event, ensure_ascii=False) + "\n"
 
-        task = asyncio.ensure_future(
-            asyncio.wait_for(asyncio.to_thread(backend.ask_stream, request, on_event), timeout_s)
+        task = asyncio.create_task(
+            timed_call("/ask/stream", partial(backend.ask_stream, request, on_event))
         )
         getter: asyncio.Future[dict[str, Any]] | None = None
         try:
@@ -299,7 +337,7 @@ def create_app(
     async def search(request: AskRequest) -> SearchResponse:
         started = time.perf_counter()
         try:
-            return await asyncio.wait_for(asyncio.to_thread(backend.search, request), timeout_s)
+            return await timed_call("/search", partial(backend.search, request))
         except TimeoutError:
             notice = ERROR_NOTICE_TIMEOUT.format(s=f"{timeout_s:g}")
         except Exception:
@@ -316,7 +354,7 @@ def create_app(
         # failure the question comes back unchanged and the page searches it as typed.
         started = time.perf_counter()
         try:
-            return await asyncio.wait_for(asyncio.to_thread(backend.rewrite, request), timeout_s)
+            return await timed_call("/rewrite", partial(backend.rewrite, request))
         except TimeoutError:
             note = f"kept your words (no rewrite within {timeout_s:g} s)"
         except Exception:

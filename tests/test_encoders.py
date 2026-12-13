@@ -388,20 +388,8 @@ def test_models_run_in_float32():
 def test_load_and_probe_model_factories_default_to_cpu(monkeypatch, settings):
     from nyaya.eval import wiring
 
-    monkeypatch.delenv("NYAYA_DEVICE", raising=False)
-    assert load_settings(env_file=None).secrets.nyaya_device == "cpu"
-    monkeypatch.setenv("NYAYA_DEVICE", "cuda")
-    assert load_settings(env_file=None).secrets.nyaya_device == "cuda"
-    monkeypatch.setenv("NYAYA_DEVICE", "tpu")
-    with pytest.raises(ConfigError, match="nyaya_device"):
-        load_settings(env_file=None)
-
-
-def test_load_and_probe_model_factories_default_to_cpu(monkeypatch, settings):
-    from nyaya.eval import wiring
-
     class Model:
-        def __init__(self, settings, *, device):
+        def __init__(self, settings, *, device="cpu"):
             self.device = device
 
     monkeypatch.setattr(enc, "Embedder", Model)
@@ -409,3 +397,73 @@ def test_load_and_probe_model_factories_default_to_cpu(monkeypatch, settings):
     embedder, reranker = wiring.make_encoders(settings)
     chain = enc.RerankerChain.from_settings(settings)
     assert embedder.device == reranker.device == chain.primary.device == "cpu"
+
+
+# --- hosted reranker first (rerank.primary = "cohere") ---------------------------------
+
+
+def _hosted_first(settings):
+    return settings.model_copy(
+        update={"rerank": settings.rerank.model_copy(update={"primary": "cohere"})}
+    )
+
+
+def test_primary_defaults_to_the_local_reranker(settings):
+    assert settings.rerank.primary == "qwen"
+
+
+def test_primary_must_be_a_known_reranker():
+    from nyaya.config import Rerank
+
+    with pytest.raises(ValueError, match="primary"):
+        Rerank(model="m", revision="", instruction="i", fallback_model="f", primary="tpu")
+
+
+def test_chain_hosted_first_uses_the_hosted_model_and_keeps_local_for_failures(settings):
+    cfg = _hosted_first(settings)
+    hosted, local = StubReranker("cohere"), StubReranker("qwen")
+    chain = enc.RerankerChain.from_settings(
+        cfg, primary_factory=lambda: hosted, fallback_factory=lambda: local
+    )
+    assert chain.rerank("q", ["a"], 1).kind == "cohere"
+    assert local.calls == 0
+    hosted.fail = True
+    out = chain.rerank("q", ["a"], 1)
+    assert out.kind == "qwen" and out.fallback_used
+
+
+def test_chain_hosted_first_without_a_key_falls_back_to_the_local_model(settings, monkeypatch):
+    cfg = _hosted_first(settings)  # the fixture has no OPENROUTER_API_KEY
+    built = []
+
+    class Local(StubReranker):
+        def __init__(self, settings):
+            super().__init__("qwen")
+            built.append(1)
+
+    monkeypatch.setattr(enc, "QwenReranker", Local)
+    chain = enc.RerankerChain.from_settings(cfg)
+    assert chain.primary is None and "OPENROUTER_API_KEY" in chain.primary_error
+    assert built == []  # the lazy fallback has not loaded yet
+    out = chain.rerank("q", ["a"], 1)
+    assert out.kind == "qwen" and out.fallback_used and built == [1]
+    chain.rerank("q", ["a"], 1)
+    assert built == [1]  # loaded once
+
+
+def test_lazy_reranker_builds_once_and_only_when_used():
+    built = []
+
+    class Model(StubReranker):
+        def scores(self, query, documents):
+            return [1.0 for _ in documents]
+
+    def factory():
+        built.append(1)
+        return Model("qwen")
+
+    lazy = enc.LazyReranker("qwen", "qwen-model", factory)
+    assert built == [] and lazy.kind == "qwen" and lazy.model_name == "qwen-model"
+    assert lazy.rerank("q", ["a", "bb"], 1)[0].index == 1
+    assert lazy.scores("q", ["a", "bb"]) == [1.0, 1.0]
+    assert built == [1]

@@ -146,11 +146,13 @@ def check(result: ProbeResult, cfg: ProbeCfg) -> list[str]:
     return failures
 
 
-def stored_threshold(conn: Any, version: str) -> float | None:
-    """`threshold_qwen` of `version` (read only)."""
-    row = conn.execute(
-        "SELECT threshold_qwen FROM index_versions WHERE id = %s", (version,)
-    ).fetchone()
+_THRESHOLD_COLUMNS = {"qwen": "threshold_qwen", "cohere": "threshold_cohere"}
+
+
+def stored_threshold(conn: Any, version: str, reranker: str = "qwen") -> float | None:
+    """`threshold_qwen` (or `threshold_cohere`) of `version` (read only)."""
+    column = _THRESHOLD_COLUMNS[reranker]
+    row = conn.execute(f"SELECT {column} FROM index_versions WHERE id = %s", (version,)).fetchone()
     if row is None:
         raise RuntimeError(f"index version {version!r} not found")
     return None if row[0] is None else float(row[0])
@@ -166,7 +168,7 @@ def dataset_path(settings: Settings, override: Path | None = None) -> Path:
 def probe_version(
     settings: Settings, conn: Any, version: str, *, dataset: Path | None = None
 ) -> tuple[dict[str, Any], list[str]]:
-    """Run the probes on `version` with the Qwen reranker and save an eval run.
+    """Run the probes on `version` with the primary reranker and save an eval run.
 
     Loads the query embedder and reranker. Returns the printed report and the
     failed bounds (empty: passed).
@@ -175,8 +177,9 @@ def probe_version(
 
     path = dataset_path(settings, dataset)
     items = read_jsonl(path, ProbeItem)
-    threshold = stored_threshold(conn, version)
-    embedder, reranker = wiring.make_encoders(settings, "qwen")
+    kind = settings.rerank.primary
+    threshold = stored_threshold(conn, version, kind)
+    embedder, reranker = wiring.make_encoders(settings, kind)
     retriever, _ = wiring.make_engine_retriever(
         settings, index_version=version, embedder=embedder, reranker=reranker
     )
@@ -187,7 +190,7 @@ def probe_version(
         "probe",
         metrics,
         config={
-            "reranker": "qwen",
+            "reranker": kind,
             "min_correct_refusal_share": settings.probe.min_correct_refusal_share,
             "max_wrong_refusal_share": settings.probe.max_wrong_refusal_share,
             "rerank_candidates": settings.retrieval.rerank_candidates,

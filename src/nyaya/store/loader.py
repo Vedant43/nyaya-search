@@ -5,8 +5,8 @@ step 8 "Load", file 29).
 
 1. inserts the `index_versions` row as `building`, with `threshold_qwen` and
    `threshold_cohere` seeded from `refusal.*`;
-2. COPYs, in order: judgments, chunks, vectors, aliases (only for the paths
-   just loaded), links, refs, cited_cases;
+2. COPYs one year at a time under the same transaction as the version row:
+   judgments, chunks, vectors, aliases, links, refs, and cited_cases;
 3. refreshes planner statistics. The HNSW and GIN indexes are defined once by
    the migration over the shared tables and are maintained as rows arrive;
    dropping them per load would also take them away from the active version;
@@ -20,7 +20,7 @@ step 8 "Load", file 29).
 `active`, retires the previous active version, and deletes older retired
 versions, so production keeps the active version and one retired version.
 
-Build inputs (written by `nyaya-build parse-chunk` and `embed`; `years`
+Build inputs (from `nyaya-build parse-chunk` and Kaggle; `years`
 limits the per-year files read):
 
     judgments/<year>.parquet    one row per judgment, judgments-table columns
@@ -40,6 +40,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -231,6 +232,8 @@ def read_vectors(
             )
         ids.extend(block_ids)
         blocks.append(block)
+    if len(blocks) == 1:
+        return ids, blocks[0]
     vectors = np.concatenate(blocks) if blocks else np.zeros((0, dim), dtype=np.float32)
     return ids, vectors
 
@@ -604,14 +607,24 @@ class LoadReport:
     smoke: list[SmokeOutcome]
 
 
+def _checked_build_year(build: Path, dim: int, year: int) -> BuildData:
+    data = read_build(build, dim, [year])
+    failures = check_ids((chunk.chunk_id for chunk in data.chunks), data.vector_ids)
+    if failures:
+        raise ValueError(
+            f"build for {year} is inconsistent, nothing loaded: " + "; ".join(failures)
+        )
+    return data
+
+
 def load(
     version: str,
     build_dir: Path | str,
     *,
     settings: Settings,
     conn: Any,
-    embedder: QueryEmbedder,
-    reranker: RerankService,
+    embedder: QueryEmbedder | None = None,
+    reranker: RerankService | None = None,
     smoke_path: Path | str = Path("eval") / "datasets" / "phase1_smoke.jsonl",
     engine_factory: Callable[[str], SearchEngine] | None = None,
     years: Iterable[int] | None = None,
@@ -619,22 +632,39 @@ def load(
     """Load `build_dir` as `version`; raise LoadCheckFailed (exit 5) if a check fails.
 
     `conn` is an autocommit psycopg connection with pgvector registered.
-    `engine_factory(version)` builds the engine for the checks; it defaults to
-    `PostgresSearch(index_version=version, conn=conn)`.
+    All years are copied in one transaction, with one year's artifacts in
+    memory at a time. The models are opened only after the copy and BM25 build.
+    Callers can supply both model dependencies to run the checks with fakes.
     """
+    if (embedder is None) != (reranker is None):
+        raise ValueError("supply both an embedder and a reranker, or neither")
+
     build = Path(build_dir)
-    data = read_build(build, settings.embed.dim, years)
-    pre = check_ids([c.chunk_id for c in data.chunks], data.vector_ids)
-    if pre:
-        raise ValueError("build is inconsistent, nothing loaded: " + "; ".join(pre))
+    requested = sorted(set(years)) if years is not None else None
+    year_files = _year_files(build / "judgments", ".parquet", requested)
+    if not year_files:
+        raise ValueError(f"{build / 'judgments'}: no judgment files")
+    available = [int(path.stem) for path in year_files]
+    if requested is not None and requested != available:
+        missing = sorted(set(requested) - set(available))
+        raise ValueError(f"missing judgment files for years: {missing}")
+
+    batches = ((year, _checked_build_year(build, settings.embed.dim, year)) for year in available)
+    first_year, first = next(batches)
+    counts: Counter[str] = Counter()
 
     with conn.transaction():
         insert_version_row(conn, version, settings)
-    with conn.transaction():
-        counts = copy_build(conn, version, data)
+        log.info("copying %s: %d chunks for %d", version, len(first.chunks), first_year)
+        counts.update(copy_build(conn, version, first))
+        del first
+        for year, data in batches:
+            log.info("copying %s: %d chunks for %d", version, len(data.chunks), year)
+            counts.update(copy_build(conn, version, data))
+            del data
     conn.execute("ANALYZE chunks")
     conn.execute("ANALYZE chunk_vectors")
-    log.info("loaded %s: %s", version, counts)
+    log.info("loaded %s: %s", version, dict(counts))
 
     if engine_factory is None:
         from nyaya.search.bm25 import keyword_index
@@ -665,7 +695,7 @@ def load(
             reranker = RerankerChain.from_settings(settings)
         log.info("running search smoke checks for %s", version)
         smoke_failures, smoke = smoke_check(
-            read_smoke(smoke_file), engine_factory(version), embedder, reranker, settings
+            read_smoke(smoke_file), engine, embedder, reranker, settings
         )
         failures += smoke_failures
     else:
@@ -678,7 +708,18 @@ def load(
             "UPDATE index_versions SET status = 'ready' WHERE id = %s AND status = 'building'",
             (version,),
         )
-    return LoadReport(version, "ready", counts, [], smoke)
+    return LoadReport(version, "ready", dict(counts), [], smoke)
+
+
+def require_activatable_version(conn: Any, version: str, *, lock: bool = False) -> None:
+    sql = "SELECT status FROM index_versions WHERE id = %s"
+    if lock:
+        sql += " FOR UPDATE"
+    row = conn.execute(sql, (version,)).fetchone()
+    if row is None:
+        raise LookupError(f"index version {version!r} not found")
+    if row[0] not in ("ready", "retired"):
+        raise ValueError(f"index version {version!r} is {row[0]} and cannot be activated")
 
 
 def activate(conn: Any, version: str) -> dict[str, Any]:
@@ -688,13 +729,7 @@ def activate(conn: Any, version: str) -> dict[str, Any]:
     version, which stays possible until the next activation succeeds).
     """
     with conn.transaction():
-        row = conn.execute(
-            "SELECT status FROM index_versions WHERE id = %s FOR UPDATE", (version,)
-        ).fetchone()
-        if row is None:
-            raise LookupError(f"index version {version!r} not found")
-        if row[0] not in ("ready", "retired"):
-            raise ValueError(f"index version {version!r} is {row[0]}; only ready can be activated")
+        require_activatable_version(conn, version, lock=True)
         previous = [
             r[0]
             for r in conn.execute(

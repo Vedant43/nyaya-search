@@ -229,6 +229,11 @@ request_s = 30
 llm_s = 12
 answer_deadline_s = 15
 
+[cpu_api]
+# Serving only. Index checks and evaluations use the settings above.
+rerank_candidates = 8
+request_s = 90
+
 [load]
 smoke_min_hits = 8
 

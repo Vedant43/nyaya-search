@@ -5,6 +5,7 @@ in test_store_search_db.py and skip without Postgres.
 """
 
 import json
+import weakref
 from datetime import date
 
 import numpy as np

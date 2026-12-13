@@ -744,7 +744,6 @@ def load_version(
     years: Sequence[int] | None = None,
 ) -> Any:  # pragma: no cover - needs Postgres and models
     """Load imported vectors as `version` and run the post-load checks."""
-    from nyaya.models.encoders import Embedder, RerankerChain
     from nyaya.store.db import connect
     from nyaya.store.loader import load
 
@@ -757,16 +756,12 @@ def load_version(
         raise SystemExit("Cannot load imported vectors:\n" + "\n".join(errors))
     write_summaries(settings, paths, years)
     t0 = time.perf_counter()
-    embedder = Embedder(settings, device=settings.secrets.nyaya_device)
-    reranker = RerankerChain.from_settings(settings)
     with connect(settings, autocommit=True) as conn:
         report = load(
             version,
             paths.root,
             settings=settings,
             conn=conn,
-            embedder=embedder,
-            reranker=reranker,
             smoke_path=REPO_ROOT / "eval" / "datasets" / "phase1_smoke.jsonl",
             years=years,
         )
@@ -780,8 +775,13 @@ def probe_check(settings: Settings, version: str) -> list[str]:  # pragma: no co
     """Run the activation probes on `version` and return the failed bounds."""
     from nyaya.eval.probe import probe_version
     from nyaya.store.db import connect
+    from nyaya.store.loader import require_activatable_version
 
     with connect(settings, autocommit=True) as conn:
+        try:
+            require_activatable_version(conn, version)
+        except (LookupError, ValueError) as exc:
+            raise SystemExit(str(exc)) from exc
         report, failures = probe_version(settings, conn, version)
     log.info(
         "probe %s: threshold %s, correct refusals %.2f, wrong refusals %.2f (run %s)",

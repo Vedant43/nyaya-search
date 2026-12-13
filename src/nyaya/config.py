@@ -236,6 +236,11 @@ class Timeouts(_Section):
     answer_deadline_s: int
 
 
+class CpuApi(_Section):
+    rerank_candidates: int = Field(default=8, ge=1)
+    request_s: int = Field(default=90, ge=1)
+
+
 class Load(_Section):
     smoke_min_hits: int
 
@@ -364,8 +369,6 @@ class Secrets(BaseSettings):
     kaggle_key: SecretStr | None = None
     kaggle_api_token: SecretStr | None = None
     hf_home: str | None = None
-    # Query and reference encoders run on the CPU unless explicitly overridden.
-    nyaya_device: Literal["cuda", "cpu"] = "cpu"
 
 
 class Settings(_Section):
@@ -389,6 +392,7 @@ class Settings(_Section):
     llm: Llm
     rewrite: Rewrite = Rewrite()
     timeouts: Timeouts
+    cpu_api: CpuApi = CpuApi()
     load: Load
     g6: G6
     g4: G4

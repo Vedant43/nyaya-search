@@ -81,7 +81,9 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--dataset", type=Path, default=DATASETS_DIR / "dev_v1.jsonl")
     r.add_argument("--methods", default=",".join(METHODS))
     r.add_argument("--index-version", default=None, help="default: the active version")
-    r.add_argument("--reranker", choices=["qwen", "cohere"], default="qwen")
+    r.add_argument(
+        "--reranker", choices=["qwen", "cohere"], default=None, help="default: rerank.primary"
+    )
     r.add_argument(
         "--rerank-candidates", type=int, default=None, help="default: retrieval.rerank_candidates"
     )
@@ -275,7 +277,7 @@ def cmd_retrieval(args: argparse.Namespace, settings: Settings) -> int:
             metrics,
             config={
                 "methods": methods,
-                "reranker": args.reranker,
+                "reranker": reranker_name,
                 "rerank_candidates": settings.retrieval.rerank_candidates,
             },
             dataset_version=args.dataset.stem,
